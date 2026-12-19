@@ -13,6 +13,10 @@ path = "src/lib.rs"
 name = "rcpd"
 path = "src/bin/rcpd.rs"
 
+[[bin]]
+name = "rcp"
+path = "src/bin/rcp.rs"
+
 [dependencies]
 rusqlite = { version = "0.44", features = ["bundled"] }
 serde = { version = "1", features = ["derive"] }
