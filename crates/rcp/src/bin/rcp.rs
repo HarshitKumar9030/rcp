@@ -104,14 +104,17 @@ fn project_id(c: &mut Client, a: &Args) -> String {
     if let Some(p) = a.flag("project") {
         return p.to_string();
     }
-    let path = a.flag("path").map(String::from).unwrap_or_else(|| {
-        std::env::current_dir().map(|d| d.to_string_lossy().to_string()).unwrap_or_else(|_| ".".into())
-    });
+    let path = abs(a.flag("path").unwrap_or("."));
     let r = call(c, "projects/resolve", json!({"path": path}));
     r["project"]["id"]
         .as_str()
         .map(String::from)
         .unwrap_or_else(|| die(&format!("{path} is not inside a bound project; run `rcp project bind <dir>` first")))
+}
+
+/// `--path .` and other relative paths mean the folder as the shell sees it.
+fn abs(p: &str) -> String {
+    std::fs::canonicalize(p).map(|d| d.to_string_lossy().to_string()).unwrap_or_else(|_| p.to_string())
 }
 
 fn scope(a: &Args) -> Value {
@@ -189,7 +192,7 @@ fn main() {
         }
         "project" => match a.pos.get(1).map(String::as_str) {
             Some("bind") => {
-                let path = a.pos.get(2).cloned().unwrap_or_else(|| die("project bind <path>"));
+                let path = abs(a.pos.get(2).map(String::as_str).unwrap_or_else(|| die("project bind <path>")));
                 let mut p = json!({"path": path});
                 if let Some(n) = a.flag("name") { p["name"] = json!(n); }
                 if let Some(n) = a.flag("project") { p["project_id"] = json!(n); }
