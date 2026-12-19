@@ -1,0 +1,20 @@
+[package]
+name = "rcp"
+description = "Remember Context Protocol: local runtime, user CLI and Claude Code adapter"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+
+[lib]
+name = "rcp_core"
+path = "src/lib.rs"
+
+[[bin]]
+name = "rcpd"
+path = "src/bin/rcpd.rs"
+
+[dependencies]
+rusqlite = { version = "0.44", features = ["bundled"] }
+serde = { version = "1", features = ["derive"] }
+serde_json = "1"
+libc = "0.2"
