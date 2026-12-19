@@ -275,3 +275,19 @@ pending. The runtime never flushes on its own.
 * Inject nothing for an unbound session, and never guess lineage.
 * A client that cannot reach the runtime must say so to the model rather than act
   as if there were no memories.
+
+### Adapter-recorded event kinds (informative)
+
+Adapters record lifecycle evidence with `events/record`. Kinds this implementation uses:
+`<cli>.SessionStart|PreCompact|PostCompact|SessionEnd|Notification`, `turn`, `nudge.checkpoint`,
+`usage.warning` (detail `usage`), and two gap kinds:
+
+* `limit.hit`: a usage limit stopped, or may have stopped, a turn. Detail: `summary`, `error`, `usage`
+  (`windows[] {name, used_percent, resets_at}`, `reached`), `turns_since_checkpoint`, and `observed_by`
+  (`StopFailure` or `rollout`).
+* `turn_failed`: a turn ended on another API error. Same detail shape.
+
+`context/recall` returns gap events recorded by the session and its ancestors. It also returns gap
+events recorded by the session whose checkpoint the packet inherits, at or after that checkpoint's
+`created_at`, so a successor learns that its predecessor was cut off. Renderers SHOULD show `detail.summary`
+when it is present.

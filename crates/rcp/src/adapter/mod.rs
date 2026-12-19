@@ -8,6 +8,7 @@
 
 pub mod bridge;
 pub mod hook;
+pub mod usage;
 
 use crate::client::{default_home, socket_path, Client, ClientError};
 use std::sync::OnceLock;
@@ -96,13 +97,17 @@ pub fn dispatch(p: &'static Profile, args: &[String]) -> bool {
 }
 
 /// Hook config in the shared JSON shape (`{"hooks": {Event: [{hooks: [{type, command, timeout}]}]}}`).
-pub fn hooks_json(command: &str) -> serde_json::Value {
+/// `extra` adds CLI-specific events (Claude Code: StopFailure, Notification).
+pub fn hooks_json(command: &str, extra: &[&str]) -> serde_json::Value {
     let one = || serde_json::json!([{"hooks": [{"type": "command", "command": command, "timeout": 10}]}]);
-    serde_json::json!({"hooks": {
-        "SessionStart": one(), "UserPromptSubmit": one(), "SubagentStart": one(),
-        "SubagentStop": one(), "PreCompact": one(), "PostCompact": one(),
-        "Stop": one(), "SessionEnd": one(),
-    }})
+    let mut h = serde_json::Map::new();
+    for ev in ["SessionStart", "UserPromptSubmit", "SubagentStart", "SubagentStop", "PreCompact", "PostCompact", "Stop", "SessionEnd"]
+        .iter()
+        .chain(extra)
+    {
+        h.insert((*ev).into(), one());
+    }
+    serde_json::json!({"hooks": h})
 }
 
 pub fn exe_and_home() -> (String, String) {
@@ -110,3 +115,29 @@ pub fn exe_and_home() -> (String, String) {
     (exe, default_home().to_string_lossy().to_string())
 }
 
+/// `rcp-claude statusline`: cache the status line's `rate_limits` for the hooks (Claude Code
+/// gives hooks no usage figures), then print the user's own status line if
+/// `RCP_STATUSLINE_CMD` is set, else a short usage line. No socket call: it must stay fast.
+pub fn statusline() {
+    use std::io::{Read, Write};
+    let mut raw = String::new();
+    let _ = std::io::stdin().read_to_string(&mut raw);
+    let input: serde_json::Value = serde_json::from_str(&raw).unwrap_or_default();
+    let u = input.get("rate_limits").filter(|v| v.is_object()).map(usage::from_claude_rate_limits);
+    if let (Some(u), Some(sid)) = (&u, input["session_id"].as_str()) {
+        usage::cache_write(profile().client, sid, u, crate::time::Clock::System.now_ms());
+    }
+    if let Ok(cmd) = std::env::var("RCP_STATUSLINE_CMD") {
+        if let Ok(mut child) = std::process::Command::new("sh").arg("-c").arg(&cmd).stdin(std::process::Stdio::piped()).spawn() {
+            if let Some(mut si) = child.stdin.take() {
+                let _ = si.write_all(raw.as_bytes());
+            }
+            let _ = child.wait();
+            return;
+        }
+    }
+    match u.filter(|u| !u.windows.is_empty()) {
+        Some(u) => println!("RCP · {}", u.windows.iter().map(|w| format!("{} {:.0}%", w.name, w.used_percent)).collect::<Vec<_>>().join(" · ")),
+        None => println!("RCP"),
+    }
+}

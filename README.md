@@ -121,6 +121,7 @@ Claude-to-Codex hand-over.
   `PreCompact`/`PostCompact` (`trigger` `auto`/`manual`), `Stop` and `SessionEnd` all fire.
   `additionalContext` reaches both the main thread and subagents. The hook
   `session_id` equals the `codex exec` thread id.
+* **Usage limits:** see [Usage limits](#usage-limits).
 * **Hook trust:** Codex runs a non-managed hook only after you review and trust
   it (`/hooks`). A changed hook must be trusted again. `rcp-codex settings`
   prints the hooks; it never trusts them for you.
@@ -133,6 +134,29 @@ Claude-to-Codex hand-over.
   open the internet (measured: `curl` returns 200 instead of a DNS failure). With
   the proxy, `curl` gets a 403 and the socket works. `sandbox_mode` or
   `--sandbox` override this profile.
+
+## Usage limits
+
+RCP cannot query or raise a vendor's limits. It reads what each CLI already
+exposes and uses it for one purpose: get work checkpointed before a limit stops a
+session, and record honestly when one did.
+
+| | Codex CLI 0.167.0 | Claude Code 2.1.x |
+|---|---|---|
+| Usage figures | every hook gets `transcript_path`; the rollout's `token_count` events carry `rate_limits` (5h / weekly `used_percent`, `resets_at`, `rate_limit_reached_type`). Read from the file tail. | hooks get none. Only the status line gets `rate_limits` (Pro/Max/Ultra or a spend-limit gateway). Opt-in `rcp-claude statusline` caches them under `$RCP_HOME/usage/` and can pass through your own status line via `RCP_STATUSLINE_CMD`. |
+| Limit hit | no failure hook. Detected at the next hook from `rate_limit_reached_type`, recorded once per limit window. | `StopFailure` hook (`error: rate_limit`, `billing_error`, `server_error`, ...), recorded when the turn dies. `Notification` `quota_auto_resume_*` are kept as evidence. |
+
+What the adapter does:
+
+* **Warn threshold.** At 85% or more of any window (`RCP_<CLI>_LIMIT_WARN`, `0`
+  disables), each prompt carries an `<rcp-usage>` line telling the model to
+  checkpoint now. Stop blocks once if any turn is unsaved (never loops:
+  `stop_hook_active`).
+* **When a limit stops a turn.** A `limit.hit` gap (or `turn_failed` for other
+  API errors) is recorded with the error, the usage figures and the number of
+  turns since the last checkpoint. The resumed session sees it under Known
+  gaps. So does any later session that inherits that session's checkpoint, in
+  Claude Code or Codex. RCP never claims the lost work was saved.
 
 ## How the Claude adapter maps lifecycle
 

@@ -1154,8 +1154,16 @@ impl Store {
         }
         let mut checkpoint = Value::Null;
         let mut gaps: Vec<Value> = vec![];
+        // Session whose checkpoint is inherited, and when it was written: that session's
+        // later gaps (e.g. a usage limit that cut it off) travel with the checkpoint.
+        let mut inherited: Option<(String, i64)> = None;
         if let Some((cid, origin)) = Self::pick_checkpoint(&tx, &s)? {
             if let Some(mut cv) = Self::checkpoint_json(&tx, &cid)? {
+                if let (Some(csid), Some(at)) = (cv["session_id"].as_str(), cv["created_at"].as_str().and_then(crate::time::parse_time)) {
+                    if csid != s.id {
+                        inherited = Some((csid.to_string(), at));
+                    }
+                }
                 cv["origin"] = json!(origin);
                 if let Some(ds) = cv.get("decisions").and_then(Value::as_array) {
                     for (i, d) in ds.iter().enumerate() {
@@ -1196,7 +1204,8 @@ impl Store {
             }
         }
 
-        // Recorded gap events for this session, its ancestors and its own children (most recent 10).
+        // Recorded gap events for this session and its ancestors, plus those the inherited
+        // checkpoint's session recorded after writing it (most recent 10).
         {
             let mut ids = vec![s.id.clone()];
             let mut cur = s.parent_id.clone();
@@ -1216,7 +1225,8 @@ impl Store {
             let mut n = 0;
             for row in rows {
                 let (kind, detail, at, sid) = row?;
-                if sid.as_ref().is_none_or(|x| ids.contains(x)) {
+                let from_inherited = inherited.as_ref().is_some_and(|(isid, iat)| sid.as_deref() == Some(isid.as_str()) && at >= *iat);
+                if from_inherited || sid.as_ref().is_none_or(|x| ids.contains(x)) {
                     gaps.push(json!({"kind": kind, "detail": detail.and_then(|d| serde_json::from_str::<Value>(&d).ok()), "at": fmt_time(at), "session_id": sid}));
                     n += 1;
                     if n >= 10 {

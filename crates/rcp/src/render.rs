@@ -136,6 +136,7 @@ you can propose memory changes but only the user can confirm them.\n",
             let detail = match &g["detail"] {
                 Value::String(d) => d.clone(),
                 Value::Null => String::new(),
+                d if d["summary"].is_string() => d["summary"].as_str().unwrap_or("").to_string(),
                 d => d.to_string(),
             };
             let _ = writeln!(o, "- {}: {}", s(g, "kind"), clean(&detail));

@@ -133,3 +133,87 @@ fn codex_outage_is_spooled_per_client_and_replayed() {
     assert_eq!(h.home.join("spool/codex").read_dir().unwrap().count(), 0);
 }
 
+/// A Codex rollout tail with one token_count event carrying rate_limits.
+fn rollout(dir: &Path, primary: f64, reached: Option<&str>) -> std::path::PathBuf {
+    let p = dir.join("rollout.jsonl");
+    let far = 4_000_000_000i64; // resets far in the future
+    let line = json!({"type": "event_msg", "payload": {"type": "token_count", "rate_limits": {
+        "primary": {"used_percent": primary, "window_minutes": 300, "resets_at": far},
+        "secondary": {"used_percent": 40.0, "window_minutes": 10080, "resets_at": far},
+        "rate_limit_reached_type": reached}}});
+    std::fs::write(&p, format!("{{\"type\":\"session_meta\"}}\n{line}\n")).unwrap();
+    p
+}
+
+#[test]
+fn codex_near_limit_warns_nudges_and_records_the_hit() {
+    let h = H::new();
+    let ws = h.ws("repo");
+    let pid = h.bind(&ws);
+    h.remember(&pid, "r", json!({}));
+    let roll = rollout(&h.home, 20.0, None);
+    let base = json!({"session_id": "cx-lim", "cwd": ws, "transcript_path": roll});
+    let with = |ev: &str, extra: Value| {
+        let mut v = base.clone();
+        v["hook_event_name"] = json!(ev);
+        for (k, x) in extra.as_object().unwrap() { v[k] = x.clone(); }
+        v
+    };
+    let sid = sid_of(&cx(&h, with("SessionStart", json!({"source": "startup"}))).unwrap());
+    // Low usage: ordinary turn adds nothing; Stop does not nudge (turn-count nudge needs 3 turns).
+    assert_eq!(cx(&h, with("UserPromptSubmit", json!({"prompt": "go"}))), None);
+    assert_eq!(cx(&h, with("Stop", json!({"stop_hook_active": false}))), None);
+    // 91% of the 5h window: the next prompt carries a warning, and Stop asks for a checkpoint.
+    rollout(&h.home, 91.0, None);
+    let warn = cx(&h, with("UserPromptSubmit", json!({"prompt": "go on"}))).expect("warning");
+    assert!(warn.contains("<rcp-usage>") && warn.contains("5h 91%") && warn.contains(&format!("checkpoint --session {sid}")), "{warn}");
+    let stop = cx(&h, with("Stop", json!({"stop_hook_active": false}))).unwrap();
+    assert!(stop.starts_with("BLOCK:") && stop.contains("nearly used up"), "{stop}");
+    assert_eq!(cx(&h, with("Stop", json!({"stop_hook_active": true}))), None, "never loops");
+    let (ok, _) = h.bridge_cmd(CODEX, &ws, &["checkpoint", "--session", &sid, "--goal", "saved before the limit"]);
+    assert!(ok);
+    assert_eq!(cx(&h, with("Stop", json!({"stop_hook_active": false}))), None, "nothing unsaved, no nudge");
+    // Codex reports the limit reached: recorded once as a gap, visible to the next session.
+    rollout(&h.home, 100.0, Some("primary"));
+    cx(&h, with("UserPromptSubmit", json!({"prompt": "more"})));
+    cx(&h, with("UserPromptSubmit", json!({"prompt": "more"})));
+    let ev = h.bridge().call("events/list", json!({"session_id": sid})).unwrap();
+    let hits: Vec<&Value> = ev["events"].as_array().unwrap().iter().filter(|e| e["kind"] == "limit.hit").collect();
+    assert_eq!(hits.len(), 1, "deduplicated per limit window");
+    let next = h.session_start("claude-next", &ws, "startup").unwrap();
+    assert!(next.contains("limit.hit") && next.contains("usage limit reached (primary"), "{next}");
+}
+
+#[test]
+fn claude_stop_failure_and_statusline_usage_are_tracked() {
+    let h = H::new();
+    let ws = h.ws("repo");
+    let pid = h.bind(&ws);
+    h.remember(&pid, "r", json!({}));
+    let sid = sid_of(&h.session_start("cl-lim", &ws, "startup").unwrap());
+    // Status line (opt-in) caches usage; Claude hooks themselves carry none.
+    let far = 4_000_000_000i64;
+    let sl = json!({"session_id": "cl-lim", "rate_limits": {"five_hour": {"used_percentage": 93.0, "resets_at": far}, "seven_day": {"used_percentage": 41.2, "resets_at": far}}});
+    let mut cmd = std::process::Command::new(HOOK);
+    cmd.arg("statusline").env("RCP_HOME", &h.home).stdin(std::process::Stdio::piped()).stdout(std::process::Stdio::piped());
+    let mut child = cmd.spawn().unwrap();
+    use std::io::Write;
+    child.stdin.take().unwrap().write_all(sl.to_string().as_bytes()).unwrap();
+    let out = String::from_utf8(child.wait_with_output().unwrap().stdout).unwrap();
+    assert_eq!(out.trim(), "RCP · 5h 93% · weekly 41%");
+    let warn = h.prompt("cl-lim", &ws, "continue").expect("usage warning");
+    assert!(warn.contains("5h 93%") && warn.contains("rcp-usage"), "{warn}");
+    // The turn then dies on the rate limit: StopFailure records a gap with what is at risk.
+    h.hook(json!({"hook_event_name": "StopFailure", "session_id": "cl-lim", "cwd": ws, "error": "rate_limit",
+        "error_details": "429 Too Many Requests", "last_assistant_message": "API Error: Rate limit reached"}));
+    h.hook(json!({"hook_event_name": "StopFailure", "session_id": "cl-lim", "cwd": ws, "error": "server_error"}));
+    h.hook(json!({"hook_event_name": "Notification", "session_id": "cl-lim", "cwd": ws, "notification_type": "quota_auto_resume_fired", "message": "Resuming"}));
+    let ev = h.bridge().call("events/list", json!({"session_id": sid})).unwrap();
+    let kinds: Vec<&str> = ev["events"].as_array().unwrap().iter().filter_map(|e| e["kind"].as_str()).collect();
+    assert!(kinds.contains(&"limit.hit") && kinds.contains(&"turn_failed") && kinds.contains(&"claude.Notification"), "{kinds:?}");
+    let resumed = h.session_start("cl-lim", &ws, "resume").unwrap();
+    assert!(resumed.contains("ended on `rate_limit` (429 Too Many Requests)") && resumed.contains("turn(s) since the last checkpoint"), "{resumed}");
+    // Disabled: no warnings when LIMIT_WARN=0 (a reported limit hit is still recorded).
+    let quiet = h.hook_env(json!({"hook_event_name": "UserPromptSubmit", "session_id": "cl-lim", "cwd": ws, "prompt": "x"}), &[("RCP_CLAUDE_LIMIT_WARN", "0")]);
+    assert!(quiet.is_none_or(|q| !q.contains("rcp-usage")));
+}

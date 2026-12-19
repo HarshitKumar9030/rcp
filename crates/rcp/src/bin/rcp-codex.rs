@@ -21,7 +21,7 @@ fn main() {
             let (exe, home) = exe_and_home();
             let cmd = format!("RCP_HOME='{home}' '{exe}' hook");
             println!("# hooks.json for $CODEX_HOME/hooks.json or <repo>/.codex/hooks.json; review and trust with /hooks");
-            println!("{}", serde_json::to_string_pretty(&hooks_json(&cmd)).unwrap());
+            println!("{}", serde_json::to_string_pretty(&hooks_json(&cmd, &[])).unwrap());
             println!("\n# or, for a single run, these codex flags (paths must not contain spaces or quotes):");
             let cmd1 = format!("env RCP_HOME={home} {exe} hook");
             for ev in ["SessionStart", "UserPromptSubmit", "SubagentStart", "SubagentStop", "PreCompact", "PostCompact", "Stop", "SessionEnd"] {

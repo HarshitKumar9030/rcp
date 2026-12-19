@@ -3,7 +3,7 @@
 //! missing runtime never blocks the user's session. When the runtime is
 //! unreachable the event is spooled locally and replayed later as a gap.
 
-use super::{connect, profile};
+use super::{connect, profile, usage};
 use crate::client::{default_home, Client};
 use crate::render::render_packet;
 use crate::time::{fmt_time, Clock};
@@ -73,6 +73,54 @@ fn record(c: &mut Client, session_id: Option<&str>, kind: &str, gap: bool, detai
     let _ = c.call("events/record", json!({"session_id": session_id, "client": profile().client, "kind": kind, "gap": gap, "detail": detail}));
 }
 
+/// Warn threshold in percent (`RCP_<CLI>_LIMIT_WARN`, default 85; 0 disables warnings).
+fn warn_at() -> f64 {
+    profile().env("LIMIT_WARN").and_then(|v| v.parse().ok()).unwrap_or(85.0)
+}
+
+/// Usage high enough that unsaved work is at risk, or None. Records a CLI-reported
+/// limit hit (Codex `rate_limit_reached_type`) once per limit window.
+fn usage_check(c: &mut Client, sid: &str, input: &Value) -> Option<usage::Usage> {
+    let u = usage::for_hook(profile().client, input, Clock::System.now_ms())?;
+    if let Some(kind) = &u.reached {
+        let ext = s(input, "session_id").unwrap_or("");
+        let key = format!("{kind}|{:?}", u.windows.iter().map(|w| w.resets_at).collect::<Vec<_>>());
+        let marker = default_home().join("usage").join(profile().client).join(format!("{}.hit", ext.replace(['/', '.'], "_")));
+        if std::fs::read_to_string(&marker).ok().as_deref() != Some(key.as_str()) {
+            let _ = std::fs::create_dir_all(marker.parent().unwrap());
+            let _ = std::fs::write(&marker, &key);
+            let summary = format!(
+                "{} reported a usage limit reached ({kind}; {}). A turn may have stopped before it finished; anything not checkpointed is unrecorded.",
+                profile().label, u.describe()
+            );
+            record(c, Some(sid), "limit.hit", true, json!({"summary": summary, "error": kind, "usage": u.to_json(), "observed_by": "rollout"}));
+        }
+    }
+    let w = warn_at();
+    let high = u.reached.is_some() || (w > 0.0 && u.highest().is_some_and(|x| x.used_percent >= w));
+    high.then_some(u)
+}
+
+fn usage_state(u: &usage::Usage) -> String {
+    match &u.reached {
+        Some(k) => format!("A usage limit has been reached ({k}; {}).", u.describe()),
+        None => format!("Usage limits are nearly used up: {}.", u.describe()),
+    }
+}
+
+fn usage_line(u: &usage::Usage, sid: &str) -> String {
+    let state = usage_state(u);
+    format!(
+        "<rcp-usage>{state} A limit can stop this session mid-task, and the next agent will only know what was checkpointed. \
+         Save a checkpoint now (`{} checkpoint --session {sid} ...` with goal, decisions with why, tried, verified, unverified, next), then continue.</rcp-usage>",
+        profile().bridge_cmd()
+    )
+}
+
+fn turns_since_checkpoint(c: &mut Client, sid: &str) -> i64 {
+    c.call("sessions/get", json!({"session_id": sid})).ok().and_then(|g| g["session"]["turns_since_checkpoint"].as_i64()).unwrap_or(0)
+}
+
 fn handle(c: &mut Client, event: &str, input: &Value) -> Res {
     match event {
         "SessionStart" => {
@@ -103,7 +151,12 @@ fn handle(c: &mut Client, event: &str, input: &Value) -> Res {
                 _ => "session.start",
             };
             let r = c.call("context/recall", json!({"session_id": sid, "event": ev, "record_presentation": true}))?;
-            emit("SessionStart", &render_packet(&r["packet"], Some(&profile().bridge_cmd())));
+            let mut text = render_packet(&r["packet"], Some(&profile().bridge_cmd()));
+            if let Some(u) = usage_check(c, sid, input) {
+                text.push('\n');
+                text.push_str(&usage_line(&u, sid));
+            }
+            emit("SessionStart", &text);
         }
         "UserPromptSubmit" => {
             let Some(sess) = session_for(c, input)? else { return Ok(()) };
@@ -113,14 +166,24 @@ fn handle(c: &mut Client, event: &str, input: &Value) -> Res {
             let sid = sess["id"].as_str().unwrap_or("");
             let ev = prompt_event(s(input, "prompt").unwrap_or(""));
             record(c, Some(sid), "turn", false, json!({"event": ev}));
-            if ev == "turn" && profile().env("TURN_DELTA").as_deref() == Some("0") {
-                return Ok(());
+            let mut text = String::new();
+            if !(ev == "turn" && profile().env("TURN_DELTA").as_deref() == Some("0")) {
+                // Ordinary turns only get a packet when the applicable rules changed.
+                let mode = if ev == "turn" { "delta" } else { "full" };
+                let r = c.call("context/recall", json!({"session_id": sid, "event": ev, "record_presentation": true, "mode": mode}))?;
+                if !r["unchanged"].as_bool().unwrap_or(false) {
+                    text = render_packet(&r["packet"], Some(&profile().bridge_cmd()));
+                }
             }
-            // Ordinary turns only get a packet when the applicable rules changed.
-            let mode = if ev == "turn" { "delta" } else { "full" };
-            let r = c.call("context/recall", json!({"session_id": sid, "event": ev, "record_presentation": true, "mode": mode}))?;
-            if !r["unchanged"].as_bool().unwrap_or(false) {
-                emit("UserPromptSubmit", &render_packet(&r["packet"], Some(&profile().bridge_cmd())));
+            if let Some(u) = usage_check(c, sid, input) {
+                record(c, Some(sid), "usage.warning", false, json!({"usage": u.to_json()}));
+                if !text.is_empty() {
+                    text.push('\n');
+                }
+                text.push_str(&usage_line(&u, sid));
+            }
+            if !text.is_empty() {
+                emit("UserPromptSubmit", &text);
             }
         }
         "SubagentStart" => {
@@ -196,16 +259,63 @@ fn handle(c: &mut Client, event: &str, input: &Value) -> Res {
             let _ = c.call("sync/flush", json!({"project_id": pid}));
             let every: i64 = profile().env("NUDGE_TURNS").and_then(|v| v.parse().ok()).unwrap_or(3);
             let active = input.get("stop_hook_active").and_then(Value::as_bool).unwrap_or(false);
+            let sid = sess["id"].as_str().unwrap_or("").to_string();
+            let sid = sid.as_str();
+            if !active && sess["bound"].as_bool().unwrap_or(false) {
+                // Near a usage limit, any unsaved turn is at risk: nudge regardless of NUDGE_TURNS.
+                if let Some(u) = usage_check(c, sid, input) {
+                    let turns = turns_since_checkpoint(c, sid);
+                    if turns > 0 {
+                        record(c, Some(sid), "nudge.checkpoint", false, json!({"at": "Stop", "reason": "usage", "usage": u.to_json(), "turns_since_checkpoint": turns}));
+                        block(&format!(
+                            "RCP: {} {turns} turn(s) since the last checkpoint. Save one before stopping: `{} checkpoint --session {sid} ...` with what you actually know.",
+                            usage_state(&u),
+                            profile().bridge_cmd()
+                        ));
+                        return Ok(());
+                    }
+                }
+            }
             if every > 0 && !active {
-                let sid = sess["id"].as_str().unwrap_or("");
-                let g = c.call("sessions/get", json!({"session_id": sid}))?;
-                let turns = g["session"]["turns_since_checkpoint"].as_i64().unwrap_or(0);
+                let turns = turns_since_checkpoint(c, sid);
                 if turns >= every {
                     record(c, Some(sid), "nudge.checkpoint", false, json!({"at": "Stop", "turns_since_checkpoint": turns}));
                     block(&format!(
                         "RCP: {turns} turns since this session last saved a checkpoint. If the work state changed, run `{} checkpoint --session {sid} ...` with what you actually know (goal, decisions with why, tried with why ruled out, verified, unverified, next); if nothing changed, just stop.",
                         profile().bridge_cmd()
                     ));
+                }
+            }
+        }
+        // Claude Code: the turn ended on an API error instead of Stop. Output is ignored; record it.
+        "StopFailure" => {
+            let Some(sess) = session_for(c, input)? else { return Ok(()) };
+            if !sess["bound"].as_bool().unwrap_or(false) {
+                return Ok(());
+            }
+            let sid = sess["id"].as_str().unwrap_or("");
+            let err = s(input, "error").unwrap_or("unknown");
+            let limit = matches!(err, "rate_limit" | "billing_error");
+            let turns = turns_since_checkpoint(c, sid);
+            let u = usage::for_hook(profile().client, input, Clock::System.now_ms());
+            let mut summary = format!(
+                "a {} turn ended on `{err}`{} with {turns} turn(s) since the last checkpoint; what was not checkpointed is unrecorded, so check the working tree before continuing.",
+                profile().label,
+                s(input, "error_details").map(|d| format!(" ({})", d.chars().take(120).collect::<String>())).unwrap_or_default()
+            );
+            if let Some(u) = &u {
+                summary.push_str(&format!(" Usage: {}.", u.describe()));
+            }
+            record(c, Some(sid), if limit { "limit.hit" } else { "turn_failed" }, true, json!({
+                "summary": summary, "error": err, "error_details": s(input, "error_details"),
+                "turns_since_checkpoint": turns, "usage": u.map(|u| u.to_json()), "observed_by": "StopFailure",
+            }));
+        }
+        "Notification" => {
+            let t = s(input, "notification_type").unwrap_or("");
+            if t.starts_with("quota_") {
+                if let Some(sess) = session_for(c, input)?.filter(|x| x["bound"].as_bool().unwrap_or(false)) {
+                    record(c, sess["id"].as_str(), &profile().kind("Notification"), false, json!({"notification_type": t, "message": s(input, "message")}));
                 }
             }
         }
