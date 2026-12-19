@@ -11,6 +11,7 @@ use std::time::{Duration, Instant};
 
 pub const RCPD: &str = env!("CARGO_BIN_EXE_rcpd");
 pub const HOOK: &str = env!("CARGO_BIN_EXE_rcp-claude");
+pub const CODEX: &str = env!("CARGO_BIN_EXE_rcp-codex");
 pub const CLI: &str = env!("CARGO_BIN_EXE_rcp");
 
 pub struct H {
@@ -134,7 +135,12 @@ impl H {
     }
 
     pub fn hook_env(&self, input: Value, env: &[(&str, &str)]) -> Option<String> {
-        let mut cmd = Command::new(HOOK);
+        self.hook_bin(HOOK, input, env)
+    }
+
+    /// Run a given adapter binary's `hook` command (rcp-claude or rcp-codex).
+    pub fn hook_bin(&self, bin: &str, input: Value, env: &[(&str, &str)]) -> Option<String> {
+        let mut cmd = Command::new(bin);
         cmd.arg("hook").env("RCP_HOME", &self.home).env_remove("RCP_SOCKET").env_remove("RCP_HANDOFF_REF");
         for (k, v) in env {
             cmd.env(k, v);
@@ -165,6 +171,12 @@ impl H {
 
     pub fn subagent_start(&self, parent_ext: &str, agent_id: &str, agent_type: &str, cwd: &Path) -> Option<String> {
         self.hook(json!({"hook_event_name": "SubagentStart", "session_id": parent_ext, "agent_id": agent_id, "agent_type": agent_type, "cwd": cwd}))
+    }
+
+    /// Run an adapter's bridge command in `cwd`; returns (success, stdout+stderr).
+    pub fn bridge_cmd(&self, bin: &str, cwd: &Path, args: &[&str]) -> (bool, String) {
+        let o = Command::new(bin).args(args).env("RCP_HOME", &self.home).env_remove("RCP_SOCKET").current_dir(cwd).output().unwrap();
+        (o.status.success(), format!("{}{}", String::from_utf8_lossy(&o.stdout), String::from_utf8_lossy(&o.stderr)))
     }
 
     pub fn rcp_session(&self, client: &str, ext: &str) -> Value {

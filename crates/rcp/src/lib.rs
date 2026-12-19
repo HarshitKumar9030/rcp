@@ -4,6 +4,7 @@
 //! Storage (`store`) is private to the runtime: other implementations may use a
 //! different database as long as they honour the wire semantics.
 
+pub mod adapter;
 pub mod client;
 pub mod error;
 pub mod ids;

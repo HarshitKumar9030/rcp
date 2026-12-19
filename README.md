@@ -5,6 +5,11 @@ conversation, and gives it back at the boundary where it matters: after
 compaction, on restart, to a delegated agent before it starts, or at handoff.
 Records keep their scope, revision and provenance.
 
+Adapters ship for **Claude Code** (`rcp-claude`) and **Codex CLI** (`rcp-codex`).
+Both CLIs expose the same hook contract, so the two share one lifecycle adapter
+(`crates/rcp/src/adapter`) and differ only in a small profile: client name, event
+prefix and command name.
+
 Example: you tell an agent "Use Pier to save progress and decisions on this
 repo." The conversation is compacted and the rule drops out of the summary. With
 RCP the rule lives in a local record you confirmed, and Claude Code's
@@ -43,10 +48,14 @@ crates/rcp/            runtime library + binaries
   src/server.rs          socket server, roles, peer-uid check
   src/bin/rcpd.rs        the runtime (foreground)
   src/bin/rcp.rs         your CLI (user role: bind, remember, revise, revoke, confirm…)
-  src/bin/rcp-claude/    Claude Code adapter: `hook` + native bridge commands
+  src/adapter/           shared lifecycle adapter (hooks + native bridge commands)
+  src/bin/rcp-claude/    Claude Code profile
+  src/bin/rcp-codex.rs   Codex CLI profile
   tests/behaviors.rs     end-to-end tests against the real binaries
+  tests/codex.rs         Codex payloads (captured from codex-cli 0.167.0) + Claude↔Codex sharing
 crates/rcp-probe/      independent minimal client written only from SPEC.md
 demo/claude/run.sh     live demo against the real `claude` CLI, isolated
+demo/codex/run.sh      live demo against the real `codex` CLI (+ a Claude→Codex hand-over), isolated
 scripts/bench.sh       latency of the hook paths
 ```
 
@@ -91,6 +100,40 @@ no MCP servers load. It does not touch `~/.claude`. It runs about eight model
 calls (`RCP_DEMO_MODEL`, default `sonnet`) and prints PASS/FAIL for each check,
 along with paths to the evidence log, runtime log and database.
 
+## Live Codex demo
+
+```bash
+cargo build --release --workspace && demo/codex/run.sh
+```
+
+This passes hooks and a sandbox permission profile with `-c` for each run and
+uses `--ignore-user-config`, so your `~/.codex/config.toml`, plugins and hooks stay
+out (auth still comes from `CODEX_HOME`). It also passes
+`--dangerously-bypass-hook-trust`, which skips Codex's hook-trust review for those
+runs and only for the `rcp-codex` hook the script supplies. Nothing is trusted or
+installed persistently. Section 3 also runs Claude Code, to show a real
+Claude-to-Codex hand-over.
+
+### Codex boundaries (verified on codex-cli 0.167.0)
+
+* **Hooks:** `SessionStart` (`startup`/`resume`/`compact`), `UserPromptSubmit`,
+  `SubagentStart`/`SubagentStop` (parent `session_id` + `agent_id`/`agent_type`),
+  `PreCompact`/`PostCompact` (`trigger` `auto`/`manual`), `Stop` and `SessionEnd` all fire.
+  `additionalContext` reaches both the main thread and subagents. The hook
+  `session_id` equals the `codex exec` thread id.
+* **Hook trust:** Codex runs a non-managed hook only after you review and trust
+  it (`/hooks`). A changed hook must be trusted again. `rcp-codex settings`
+  prints the hooks; it never trusts them for you.
+* **Sandbox:** by default Codex blocks Unix sockets, so the model's
+  `rcp-codex checkpoint` fails with a message saying nothing was saved.
+  Restoring memory still works, because hooks run outside the sandbox. To let
+  the model write back, use the permission profile that `rcp-codex settings`
+  prints. It is `:workspace` plus that one socket, with Codex's network proxy on
+  and no allowed domains. Without the proxy, `network.enabled = true` would also
+  open the internet (measured: `curl` returns 200 instead of a DNS failure). With
+  the proxy, `curl` gets a 403 and the socket works. `sandbox_mode` or
+  `--sandbox` override this profile.
+
 ## How the Claude adapter maps lifecycle
 
 | Claude Code hook | RCP action |
@@ -103,7 +146,10 @@ along with paths to the evidence log, runtime log and database.
 | `PreCompact`, `PostCompact`, `SessionEnd` | record lifecycle evidence only |
 | runtime unreachable | the event is spooled to `$RCP_HOME/spool` and the model is told memory was not restored. On reconnect the spool is replayed as `adapter_unavailable` gaps |
 
-The model writes back with `rcp-claude checkpoint|recall|propose|complete --session <its id>`.
+Codex uses the same mapping through `rcp-codex`, recording evidence as
+`codex.SessionStart`, `codex.PreCompact` and so on.
+
+The model writes back with `rcp-claude` or `rcp-codex checkpoint|recall|propose|complete --session <its id>`.
 These commands connect with the bridge role, so they cannot confirm or revoke
 anything. They also refuse a session that belongs to a different project than the
 current directory.

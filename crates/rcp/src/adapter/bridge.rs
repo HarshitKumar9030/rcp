@@ -3,23 +3,24 @@
 //! MCP server is involved. They can read, checkpoint, propose and record
 //! completion; they can never confirm or revoke (no user token is ever read).
 //!
-//!   rcp-claude checkpoint --session S [--goal G] [--decision D [--why W]]...
+//!   <adapter> checkpoint --session S [--goal G] [--decision D [--why W]]...
 //!                         [--tried T [--why-ruled-out W]]... [--verified V]...
 //!                         [--unverified U]... [--next N]... [--event-id E] [--json FILE|-]
-//!   rcp-claude recall     --session S [--event turn]
-//!   rcp-claude propose    --session S [--kind instruction|commitment] [--on EVENT]
+//!   <adapter> recall     --session S [--event turn]
+//!   <adapter> propose    --session S [--kind instruction|commitment] [--on EVENT]
 //!                         [--not-before RFC3339] [--supersedes MEM --base-revision N] TEXT...
-//!   rcp-claude complete   --session S --memory M --revision N --note TEXT
+//!   <adapter> complete   --session S --memory M --revision N --note TEXT
 
-use crate::connect;
-use rcp_core::client::Client;
-use rcp_core::ids::fnv64;
-use rcp_core::render::render_packet;
+use super::{connect, profile};
+use crate::client::{default_home, socket_path, ClientError};
+use crate::client::Client;
+use crate::ids::fnv64;
+use crate::render::render_packet;
 use serde_json::{json, Value};
 use std::io::Read;
 
 fn die(m: &str) -> ! {
-    eprintln!("rcp-claude: {m}");
+    eprintln!("{}: {m}", profile().bin);
     std::process::exit(1)
 }
 
@@ -62,16 +63,27 @@ fn session(c: &mut Client, flags: &[(String, String)]) -> (String, String) {
     (sid.to_string(), pid)
 }
 
-pub fn main(cmd: &str, args: &[String]) {
+pub fn run(cmd: &str, args: &[String]) {
     let (flags, pos) = parse(args);
-    let mut c = connect().unwrap_or_else(|e| die(&e.to_string()));
+    let mut c = connect().unwrap_or_else(|e| {
+        if let ClientError::Io(io) = &e {
+            if io.raw_os_error() == Some(libc::EPERM) {
+                die(&format!(
+                    "the sandbox blocked the RCP socket {}; NOTHING was saved. Tell the user: their agent sandbox must allow this one socket \
+                     (for Codex, `rcp-codex settings` prints a permission profile that allows it while keeping the internet blocked).",
+                    socket_path(&default_home()).display()
+                ));
+            }
+        }
+        die(&e.to_string())
+    });
     let (sid, pid) = session(&mut c, &flags);
     let out = match cmd {
         "checkpoint" => checkpoint(&mut c, &sid, &flags),
         "recall" => {
             let ev = get(&flags, "event").unwrap_or("turn");
             let r = c.call("context/recall", json!({"session_id": sid, "event": ev})).unwrap_or_else(|e| die(&e.to_string()));
-            render_packet(&r["packet"], Some(&crate::bridge_cmd()))
+            render_packet(&r["packet"], Some(&profile().bridge_cmd()))
         }
         "propose" => {
             let text = pos.join(" ");
