@@ -1,127 +1,175 @@
+<div align="center">
+
 # RCP: Remember Context Protocol
 
-RCP keeps what you deliberately asked AI agents to remember outside any one
-conversation, and gives it back at the boundary where it matters: after
-compaction, on restart, to a delegated agent before it starts, or at handoff.
-Records keep their scope, revision and provenance.
+**Durable, local memory for coding agents, restored at the lifecycle boundaries where context is lost.**
 
-Adapters ship for **Claude Code** (`rcp-claude`) and **Codex CLI** (`rcp-codex`).
-Both CLIs expose the same hook contract, so the two share one lifecycle adapter
-(`crates/rcp/src/adapter`) and differ only in a small profile: client name, event
-prefix and command name.
+[![CI](https://github.com/getpier-dev/rcp/actions/workflows/ci.yml/badge.svg)](https://github.com/getpier-dev/rcp/actions/workflows/ci.yml)
+[![License: Apache-2.0](https://img.shields.io/badge/license-Apache--2.0-blue.svg)](LICENSE)
+[![Protocol](https://img.shields.io/badge/protocol-RCP%200.1-6f42c1.svg)](SPEC.md)
+[![Rust](https://img.shields.io/badge/rust-stable-orange.svg?logo=rust)](https://www.rust-lang.org)
+[![Platforms](https://img.shields.io/badge/platform-macOS%20%7C%20Linux-lightgrey.svg)](#install)
+[![Claude Code](https://img.shields.io/badge/Claude%20Code-adapter-d97757.svg)](#claude-code)
+[![Codex CLI](https://img.shields.io/badge/Codex%20CLI-adapter-10a37f.svg)](#codex-cli)
+[![No MCP](https://img.shields.io/badge/MCP-not%20required-success.svg)](#how-it-works)
 
-Example: you tell an agent "Use Pier to save progress and decisions on this
-repo." The conversation is compacted and the rule drops out of the summary. With
-RCP the rule lives in a local record you confirmed, and Claude Code's
-`SessionStart(compact)` hook puts it back before the next model turn. A delegated
-subagent gets the rules scoped to it through `SubagentStart`, under its own
-identity.
+[Spec](SPEC.md) · [Schema](schemas/rcp-0.1.schema.json) · [Contributing](CONTRIBUTING.md) · [Security](SECURITY.md)
 
-* Local only. No account, no cloud service, no model API key. One foreground
-  process per user (`rcpd`), a 0600 Unix socket, SQLite.
-* Open wire contract: [SPEC.md](SPEC.md) (JSON-RPC 2.0, version 0.1) and
-  [schemas/rcp-0.1.schema.json](schemas/rcp-0.1.schema.json). Storage is not part
-  of the contract.
-* No MCP. Memory reaches the model through lifecycle hooks. The model writes back
-  by running native bridge commands in its shell. Each `<rcp-memory>` block
-  explains RCP and names the exact command, so neither you nor the model needs
-  to know RCP in advance.
-* Pier is an optional, opt-in sink for checkpoints. RCP works with no sink at all.
-  This milestone ships only a mock sink.
+</div>
+
+---
+
+Agents forget. A rule you gave an hour ago drops out of a compaction summary, a
+subagent starts without it, a new session or a different tool starts from zero.
+RCP keeps what you **deliberately** asked agents to remember in a local record you
+confirmed, and hands it back exactly when it matters: after compaction, on
+restart, to a delegated agent before it starts, at handoff, and across tools.
+
+> **Example.** You tell an agent *"Keep track of failed approaches in this repo."*
+> The conversation is compacted and the rule falls out of the summary. With RCP the
+> rule lives in a record you confirmed, and the `SessionStart(compact)` hook puts it
+> back before the next model turn. A subagent gets the rules scoped to it, under its
+> own identity. Tomorrow, a Codex session in the same repo starts with the same rule
+> and the checkpoint Claude Code left behind.
+
+## Highlights
+
+- **Local only.** No account, no cloud service, no model API key. One foreground
+  process per user (`rcpd`), a `0600` Unix socket, SQLite.
+- **Open wire contract.** JSON-RPC 2.0, [versioned spec](SPEC.md) and
+  [JSON Schema](schemas/rcp-0.1.schema.json). Storage is not part of the contract; an
+  [independent client](crates/rcp-probe) is built from the spec alone.
+- **Native, no MCP.** Memory reaches the model through lifecycle hooks; the model
+  writes back with ordinary shell commands. Each `<rcp-memory>` block explains RCP
+  and names the exact command, so nobody has to prompt for it.
+- **Never silently drops a rule.** Packets are budgeted; overflow becomes references
+  with `complete: false`. No embeddings, no summarisation model.
+- **Honest about gaps.** A missing reason stays `null`. An outage, an unlinked child
+  or a usage limit that cut a session off is reported, never papered over.
+- **Fast.** About 3 ms per hook including process spawn.
+- **Works across tools.** Claude Code and Codex CLI share the same records.
 
 ## Three kinds of record
 
 | | Standing instruction | Commitment | Checkpoint |
 |---|---|---|---|
 | Example | "Keep track of failed approaches in this workspace." | "At handoff, tell the next agent which tests you didn't run." | goal, decisions + why, tried + why ruled out, verified, unverified, next |
-| In force when | the user confirms it, until revised or revoked | its event happens (and `not_before` has passed) | always informational, never authority |
-| Who writes | user confirms; agents can only propose | user confirms; agents complete it explicitly | any bound session, under its own id |
+| In force when | you confirm it, until revised or revoked | its event happens (and `not_before` has passed) | always informational, never authority |
+| Who writes | you confirm; agents can only propose | you confirm; agents complete it explicitly | any bound session, under its own id |
 
-Unknown stays unknown: a missing reason is stored as `null` and shown as a gap. It
-is never inferred.
+Every record has a stable id, scope (all, main, delegated, one agent type, one
+session), revision, provenance and timestamps. Revisions and revocations keep an
+audit trail, and writes carry an expected revision to reject stale updates.
 
-## Layout
+## How it works
 
+```mermaid
+flowchart LR
+    U([You]) -- "rcp remember / revise / revoke" --> D
+    subgraph Local machine
+      D[(rcpd<br/>SQLite)]
+      A1[rcp-claude hook] <-- JSON-RPC over Unix socket --> D
+      A2[rcp-codex hook] <-- JSON-RPC over Unix socket --> D
+    end
+    CC[Claude Code] -- "SessionStart / SubagentStart / prompt" --> A1
+    A1 -- "&lt;rcp-memory&gt; context" --> CC
+    CX[Codex CLI] -- same hooks --> A2
+    A2 -- "&lt;rcp-memory&gt; context" --> CX
+    CC -. "rcp-claude checkpoint" .-> D
+    CX -. "rcp-codex checkpoint" .-> D
 ```
-crates/rcp/            runtime library + binaries
-  src/store.rs           SQLite implementation of every method (private layout)
-  src/server.rs          socket server, roles, peer-uid check
-  src/bin/rcpd.rs        the runtime (foreground)
-  src/bin/rcp.rs         your CLI (user role: bind, remember, revise, revoke, confirm…)
-  src/adapter/           shared lifecycle adapter (hooks + native bridge commands)
-  src/bin/rcp-claude/    Claude Code profile
-  src/bin/rcp-codex.rs   Codex CLI profile
-  tests/behaviors.rs     end-to-end tests against the real binaries
-  tests/codex.rs         Codex payloads (captured from codex-cli 0.167.0) + Claude↔Codex sharing
-crates/rcp-probe/      independent minimal client written only from SPEC.md
-demo/claude/run.sh     live demo against the real `claude` CLI, isolated
-demo/codex/run.sh      live demo against the real `codex` CLI (+ a Claude→Codex hand-over), isolated
-scripts/bench.sh       latency of the hook paths
-```
 
-## Build and test
+1. **You** bind a folder to a project and confirm rules with the `rcp` CLI (the only
+   path that can create authority).
+2. **Hooks** (`SessionStart`, `UserPromptSubmit`, `SubagentStart`, …) ask `rcpd` for a
+   packet and inject it as context. Ordinary turns get only deltas.
+3. **Agents** save checkpoints and complete commitments by running bridge commands in
+   their own shell. They can propose memory changes but never confirm them.
+
+## Install
+
+Requires stable Rust and macOS or Linux.
 
 ```bash
+git clone https://github.com/getpier-dev/rcp && cd rcp
 cargo build --release --workspace
+export PATH=$PWD/target/release:$PATH
 ```
 
-```bash
-cargo test --workspace
-```
+This builds `rcpd` (runtime), `rcp` (your CLI), `rcp-claude`, `rcp-codex`
+(adapters) and `rcp-probe` (reference client).
 
-## Try it by hand (isolated, nothing installed)
+## Quick start (isolated, nothing installed)
 
 ```bash
-export RCP_HOME=$(mktemp -d)/home PATH=$PWD/target/release:$PATH
+export RCP_HOME=$(mktemp -d)/home
 rcpd &                                   # foreground runtime; Ctrl-C or kill to stop
 mkdir -p /tmp/rcp-try && rcp project bind /tmp/rcp-try
-rcp remember --path /tmp/rcp-try "Use Pier to save progress and decisions on this repo."
+rcp remember --path /tmp/rcp-try "Keep track of failed approaches in this repo."
 rcp commit   --path /tmp/rcp-try --on handoff "Tell the next agent which tests you didn't run."
 rcp-claude settings > /tmp/rcp-settings.json      # prints hook config; installs nothing
 cd /tmp/rcp-try && claude --settings /tmp/rcp-settings.json
 ```
 
-Inside that session, the first `<rcp-memory>` block shows the rule. Run `/compact`
-and the block comes back. Start a prompt with `handoff` and the commitment
-appears. `rcp list`, `rcp show <id>`, `rcp revise <id> "…"` and `rcp revoke <id>`
-manage memories from outside the chat. `rcp-probe recall --cwd /tmp/rcp-try`
+Inside that session the first `<rcp-memory>` block shows the rule. Run `/compact`
+and it comes back. Start a prompt with `handoff` and the commitment appears.
+Outside the chat, manage memory with `rcp list`, `rcp show <id>`,
+`rcp revise <id> "…"` and `rcp revoke <id>`. `rcp-probe recall --cwd /tmp/rcp-try`
 reads the same state as a separate client.
 
-## Live Claude Code demo
+## Supported clients
 
-```bash
-cargo build --release --workspace && demo/claude/run.sh
-```
+| Client | Verified on | Restore memory | Agent write-back | Subagents | Compaction | Usage limits |
+|---|---|---|---|---|---|---|
+| Claude Code | 2.1.337 | ✅ hooks | ✅ shell bridge | ✅ scoped, own identity | ✅ `SessionStart(compact)` | ✅ `StopFailure` + opt-in status line |
+| Codex CLI | 0.167.0 | ✅ hooks | ✅ with the printed sandbox profile | ✅ scoped, own identity | ✅ auto-compaction | ✅ rollout `rate_limits` |
 
-The script makes a temporary `RCP_HOME` and git workspace under `/tmp`. It passes
-hooks with `--settings` for these runs only, uses `--setting-sources project,local`
-so your user settings and their hooks stay out, and uses `--strict-mcp-config` so
-no MCP servers load. It does not touch `~/.claude`. It runs about eight model
-calls (`RCP_DEMO_MODEL`, default `sonnet`) and prints PASS/FAIL for each check,
-along with paths to the evidence log, runtime log and database.
+Support is claimed only for the versions tested. Each client's boundary is
+documented below; please [open an issue](https://github.com/getpier-dev/rcp/issues/new/choose)
+to request another client.
 
-## Live Codex demo
+### Claude Code
 
-```bash
-cargo build --release --workspace && demo/codex/run.sh
-```
+`rcp-claude settings` prints a settings snippet (hooks, bridge permissions,
+optional status line). It installs nothing; pass it with `--settings` or merge it
+yourself.
 
-This passes hooks and a sandbox permission profile with `-c` for each run and
-uses `--ignore-user-config`, so your `~/.codex/config.toml`, plugins and hooks stay
-out (auth still comes from `CODEX_HOME`). It also passes
-`--dangerously-bypass-hook-trust`, which skips Codex's hook-trust review for those
-runs and only for the `rcp-codex` hook the script supplies. Nothing is trusted or
-installed persistently. Section 3 also runs Claude Code, to show a real
-Claude-to-Codex hand-over.
+#### Lifecycle mapping
 
-### Codex boundaries (verified on codex-cli 0.167.0)
+| Claude Code hook | RCP action |
+|---|---|
+| `SessionStart` (`startup`/`resume`/`compact`/`clear`) | register the session (stable id per Claude `session_id`), recall for `session.*`, inject the packet as `additionalContext` |
+| `UserPromptSubmit` | prompt starting with `handoff` → full recall for `handoff`; otherwise a delta recall that injects only if a rule was revised or revoked |
+| `SubagentStart` | link the child under the parent (`agent_id`, `agent_type`), recall for `subagent.start`, inject into the child |
+| `SubagentStop` | record the observed stop. A child with no checkpoint is asked once to record one; if it still has none, that becomes a gap for the parent |
+| `Stop` | flush the opt-in sink; after N turns without a checkpoint (`RCP_CLAUDE_NUDGE_TURNS`, default 3, 0 = off), ask once to checkpoint |
+| `PreCompact`, `PostCompact`, `SessionEnd` | record lifecycle evidence only |
+| runtime unreachable | the event is spooled to `$RCP_HOME/spool` and the model is told memory was not restored. On reconnect the spool is replayed as `adapter_unavailable` gaps |
+
+Codex uses the same mapping through `rcp-codex`, recording evidence as
+`codex.SessionStart`, `codex.PreCompact` and so on.
+
+The model writes back with `rcp-claude` or `rcp-codex checkpoint|recall|propose|complete --session <its id>`.
+These commands connect with the bridge role, so they cannot confirm or revoke
+anything. They also refuse a session that belongs to a different project than the
+current directory.
+
+A separate session launched on purpose can carry a trusted reference instead of a
+pasted recap: `rcp handoff-ref --session <id>` returns a single-use `rcpref_…`;
+start the new session with `RCP_HANDOFF_REF=rcpref_… claude …`.
+
+### Codex CLI
+
+`rcp-codex settings` prints `hooks.json`, equivalent one-run `-c` flags and a
+sandbox permission profile. It never trusts hooks for you.
+
+**Boundaries (verified on codex-cli 0.167.0):**
 
 * **Hooks:** `SessionStart` (`startup`/`resume`/`compact`), `UserPromptSubmit`,
   `SubagentStart`/`SubagentStop` (parent `session_id` + `agent_id`/`agent_type`),
   `PreCompact`/`PostCompact` (`trigger` `auto`/`manual`), `Stop` and `SessionEnd` all fire.
   `additionalContext` reaches both the main thread and subagents. The hook
   `session_id` equals the `codex exec` thread id.
-* **Usage limits:** see [Usage limits](#usage-limits).
 * **Hook trust:** Codex runs a non-managed hook only after you review and trust
   it (`/hooks`). A changed hook must be trusted again. `rcp-codex settings`
   prints the hooks; it never trusts them for you.
@@ -158,44 +206,22 @@ What the adapter does:
   gaps. So does any later session that inherits that session's checkpoint, in
   Claude Code or Codex. RCP never claims the lost work was saved.
 
-## How the Claude adapter maps lifecycle
+## Security model
 
-| Claude Code hook | RCP action |
-|---|---|
-| `SessionStart` (`startup`/`resume`/`compact`/`clear`) | register the session (stable id per Claude `session_id`), recall for `session.*`, inject the packet as `additionalContext` |
-| `UserPromptSubmit` | prompt starting with `handoff` → full recall for `handoff`; otherwise a delta recall that injects only if a rule was revised or revoked |
-| `SubagentStart` | link the child under the parent (`agent_id`, `agent_type`), recall for `subagent.start`, inject into the child |
-| `SubagentStop` | record the observed stop. A child with no checkpoint is asked once to record one; if it still has none, that becomes a gap for the parent |
-| `Stop` | flush the opt-in sink; after N turns without a checkpoint (`RCP_CLAUDE_NUDGE_TURNS`, default 3, 0 = off), ask once to checkpoint |
-| `PreCompact`, `PostCompact`, `SessionEnd` | record lifecycle evidence only |
-| runtime unreachable | the event is spooled to `$RCP_HOME/spool` and the model is told memory was not restored. On reconnect the spool is replayed as `adapter_unavailable` gaps |
+- Only processes running as your uid can connect (socket `0600`, `0700` directory,
+  peer-uid check).
+- The user role needs `$RCP_HOME/user.token`. Adapters never read it, so hooks and
+  bridge commands can only propose.
+- **Any process with your uid can read that token**, including an agent's shell
+  tool. To stop an agent from self-confirming, deny it, for example with Claude Code
+  permissions `Read(~/.rcp/user.token)` and `Bash(rcp *)`. On one machine and one
+  uid the protocol separates authority but cannot enforce it against a hostile local
+  process.
+- With sync off (the default) nothing is queued or delivered anywhere.
 
-Codex uses the same mapping through `rcp-codex`, recording evidence as
-`codex.SessionStart`, `codex.PreCompact` and so on.
+See [SECURITY.md](SECURITY.md) to report a vulnerability.
 
-The model writes back with `rcp-claude` or `rcp-codex checkpoint|recall|propose|complete --session <its id>`.
-These commands connect with the bridge role, so they cannot confirm or revoke
-anything. They also refuse a session that belongs to a different project than the
-current directory.
-
-A separate session launched on purpose can carry a trusted reference instead of a
-pasted recap: `rcp handoff-ref --session <id>` returns a single-use `rcpref_…`;
-start the new Claude with `RCP_HANDOFF_REF=rcpref_… claude …`.
-
-## Security boundary (be precise about it)
-
-* Only processes running as your uid can connect (socket 0600, 0700 dir, peer-uid
-  check).
-* The user role needs `$RCP_HOME/user.token`. The adapter never reads it, so
-  hooks and bridge commands can only propose. **Any process with your uid can read
-  that file.** That includes an agent's shell tool. To stop an agent from
-  self-confirming, deny it in Claude Code permissions, for example
-  `Read(~/.rcp/user.token)` and `Bash(rcp *)`.
-  The protocol separates authority, but on one machine and one uid it cannot
-  enforce that separation against a hostile local process.
-* With sync off (the default), no checkpoint is queued and nothing is delivered.
-
-## Speed
+## Performance
 
 Release build, Apple Silicon, measured by `scripts/bench.sh 200` (including process
 spawn of the hook binary):
@@ -210,7 +236,46 @@ spawn of the hook binary):
 No async runtime and no background work. One thread per connection, prepared
 statement cache, WAL with `synchronous=FULL`. Binaries are 0.4–2.7 MB.
 
-## Status of this milestone
+## Development
 
-See the report at the end of the session or `git log` for what is verified,
-what is mocked, and what remains.
+```bash
+cargo test --workspace          # end-to-end tests against the real binaries, fake clock, no network
+scripts/bench.sh 200            # hook-path latency
+demo/claude/run.sh              # live Claude Code demo (isolated temp dirs; uses your Claude login)
+demo/codex/run.sh               # live Codex demo, incl. a Claude → Codex hand-over
+```
+
+The live demos use temporary `RCP_HOME`s and workspaces, pass hooks per run
+(`--settings`, `-c`) and keep your global agent config out
+(`--setting-sources project,local`, `--strict-mcp-config`, `--ignore-user-config`).
+They make real model calls and print PASS/FAIL per check with paths to the evidence.
+
+<details>
+<summary>Repository layout</summary>
+
+```
+crates/rcp/            runtime library + binaries
+  src/store.rs           SQLite implementation of every method (private layout)
+  src/server.rs          socket server, roles, peer-uid check
+  src/adapter/           shared lifecycle adapter (hooks, bridge, usage limits)
+  src/bin/rcpd.rs        the runtime (foreground)
+  src/bin/rcp.rs         your CLI (user role)
+  src/bin/rcp-claude/    Claude Code profile
+  src/bin/rcp-codex.rs   Codex CLI profile
+  tests/                 end-to-end tests
+crates/rcp-probe/      independent minimal client written only from SPEC.md
+demo/                  live demos against the real CLIs
+scripts/bench.sh       latency of the hook paths
+```
+
+</details>
+
+## Status
+
+RCP is an early **v0** (protocol 0.1). The wire contract may still change before
+1.0; breaking changes will bump the protocol version. Pier sync ships as a mock
+sink only. Contributions are welcome. Start with [CONTRIBUTING.md](CONTRIBUTING.md).
+
+## License
+
+Licensed under the [Apache License, Version 2.0](LICENSE).
