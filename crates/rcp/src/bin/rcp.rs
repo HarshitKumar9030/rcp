@@ -30,6 +30,8 @@ const USAGE: &str = "usage: rcp [--json] <command>
   handoff-ref --session S                   single-use reference for launching a separate session
   sync <status|flush|pull> [--path P]
 
+  setup [claude] [codex] [service]          wire the hooks and keep rcpd running (default: all that apply)
+  setup remove [claude] [codex] [service]   take RCP's entries and the service out again
   pier login [--url URL]                    paste a Pier API key (stored in $RCP_HOME/pier.json, 0600)
   pier link <pier-project> [--path P | --project ID]   which Pier project this RCP project syncs to
   pier status | pier logout
@@ -160,6 +162,9 @@ fn main() {
         println!("{USAGE}");
         return;
     };
+    if cmd == "setup" {
+        return setup(&a);
+    }
     if cmd == "pier" && a.pos.get(1).map(String::as_str) != Some("link") {
         return pier(&a);
     }
@@ -371,5 +376,44 @@ fn pier(a: &Args) {
             println!("{}", if gone { "Signed out. Queued checkpoints stay saved locally." } else { "Not signed in." });
         }
         _ => die("pier login|link|status|logout"),
+    }
+}
+
+fn setup(a: &Args) {
+    use rcp_core::setup;
+    let words: Vec<&str> = a.pos.iter().skip(1).map(String::as_str).collect();
+    let remove = words.contains(&"remove");
+    let named: Vec<&str> = words.iter().copied().filter(|w| *w != "remove").collect();
+    if let Some(w) = named.iter().find(|w| !["claude", "codex", "service"].contains(w)) {
+        die(&format!("unknown setup part {w}: use claude, codex or service"));
+    }
+    let want = |p: &str, bin: &str| if named.is_empty() { remove || p == "service" || setup::has(bin) } else { named.contains(&p) };
+    let mut ok = true;
+    let mut report = |r: Result<String, String>| match r {
+        Ok(m) => println!("  {m}"),
+        Err(e) => {
+            ok = false;
+            eprintln!("  rcp: {e}")
+        }
+    };
+    if named.is_empty() {
+        report(setup::link_bins(remove));
+    }
+    if want("service", "") {
+        report(setup::service(&default_home(), remove));
+    }
+    if want("claude", "claude") {
+        report(setup::claude(remove));
+    }
+    if want("codex", "codex") {
+        report(setup::codex(remove));
+    }
+    if !remove && ok {
+        println!(
+            "\nNext, in each repo you want remembered:\n  rcp project bind .\n\nTo share memory with Pier (optional; you type the key, never an agent):\n  rcp pier login\n  rcp pier link <git remote or Pier project> --path .\n  rcp project sync on --path .\n\nRestart Claude Code or Codex to load the hooks."
+        );
+    }
+    if !ok {
+        std::process::exit(1);
     }
 }

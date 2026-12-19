@@ -99,6 +99,18 @@ export PATH=$PWD/target/release:$PATH
 This builds `rcpd` (runtime), `rcp` (your CLI), `rcp-claude`, `rcp-codex`
 (adapters) and `rcp-probe` (reference client).
 
+To use it every day, run `rcp setup` once:
+
+```bash
+./target/release/rcp setup        # or: rcp setup claude | codex | service
+```
+
+It links the binaries into `~/.local/bin` and keeps `rcpd` running at login (a LaunchAgent on
+macOS, a systemd user service on Linux). It also adds the hooks to `~/.claude/settings.json` and
+`~/.codex/hooks.json`, keeping your own and saving a `.rcp-backup` copy first. Codex still asks you
+to trust new hooks (`/hooks`). `rcp setup remove` undoes all of it. Then bind each repo:
+`rcp project bind .`
+
 ## Quick start (isolated, nothing installed)
 
 ```bash
@@ -192,8 +204,8 @@ over MCP).
 
 ```sh
 rcp pier login                       # paste a key from getpier.dev/app/keys (shared-context scopes)
-rcp pier link github.com/you/repo    # which Pier project this repo syncs to
-rcp project sync on                  # nothing leaves the machine until you do this
+rcp pier link github.com/you/repo --path .   # which Pier project this repo syncs to
+rcp project sync on --path .                 # nothing leaves the machine until you do this
 ```
 
 From then on the Stop hook delivers new checkpoints to Pier, and SessionStart pulls

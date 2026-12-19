@@ -10,6 +10,7 @@ pub mod error;
 pub mod ids;
 pub mod render;
 pub mod server;
+pub mod setup;
 pub mod sink;
 pub mod store;
 pub mod time;

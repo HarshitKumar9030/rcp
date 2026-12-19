@@ -1,0 +1,326 @@
+//! `rcp setup`: wire RCP into Claude Code and Codex and keep `rcpd` running, in one step.
+//!
+//! It only adds RCP's own entries and leaves everything else in the files as it was. Each file it
+//! changes is copied to `<file>.rcp-backup` first, and `rcp setup --remove` takes RCP's entries
+//! out again. Codex hooks still have to be trusted in Codex (`/hooks`); setup never trusts them.
+
+use serde_json::{json, Map, Value};
+use std::path::{Path, PathBuf};
+use std::process::Command;
+
+pub const LABEL: &str = "dev.getpier.rcpd";
+
+/// Which parts to set up. With none named, every part whose tool is installed.
+#[derive(Debug, Default, Clone, Copy)]
+pub struct Parts {
+    pub claude: bool,
+    pub codex: bool,
+    pub service: bool,
+}
+
+fn home() -> PathBuf {
+    std::env::var_os("HOME").map(PathBuf::from).unwrap_or_else(|| PathBuf::from("/"))
+}
+
+pub fn claude_settings_path() -> PathBuf {
+    std::env::var_os("CLAUDE_CONFIG_DIR").map(PathBuf::from).unwrap_or_else(|| home().join(".claude")).join("settings.json")
+}
+
+pub fn codex_hooks_path() -> PathBuf {
+    std::env::var_os("CODEX_HOME").map(PathBuf::from).unwrap_or_else(|| home().join(".codex")).join("hooks.json")
+}
+
+/// The binaries live together; setup points hooks at the ones next to this `rcp`.
+pub fn bin_dir() -> PathBuf {
+    std::env::current_exe().ok().and_then(|p| p.parent().map(Path::to_path_buf)).unwrap_or_else(|| PathBuf::from("."))
+}
+
+fn ours(v: &Value, marker: &str) -> bool {
+    v.to_string().contains(marker)
+}
+
+/// Add RCP's hook groups, replacing any older RCP entries, keeping everyone else's.
+pub fn merge_hooks(target: &mut Value, add: &Value, marker: &str) {
+    if !target.is_object() {
+        *target = json!({});
+    }
+    let hooks = target.as_object_mut().unwrap().entry("hooks").or_insert_with(|| json!({}));
+    if !hooks.is_object() {
+        *hooks = json!({});
+    }
+    let hooks = hooks.as_object_mut().unwrap();
+    for (ev, groups) in add.as_object().into_iter().flatten() {
+        let list = hooks.entry(ev.clone()).or_insert_with(|| json!([]));
+        let mut kept: Vec<Value> = list.as_array().cloned().unwrap_or_default().into_iter().filter(|g| !ours(g, marker)).collect();
+        kept.extend(groups.as_array().cloned().unwrap_or_default());
+        *list = Value::Array(kept);
+    }
+}
+
+/// Take RCP's entries out; drop events left empty.
+pub fn strip_hooks(target: &mut Value, marker: &str) -> usize {
+    let mut n = 0;
+    if let Some(hooks) = target.get_mut("hooks").and_then(Value::as_object_mut) {
+        for list in hooks.values_mut() {
+            if let Some(arr) = list.as_array_mut() {
+                let before = arr.len();
+                arr.retain(|g| !ours(g, marker));
+                n += before - arr.len();
+            }
+        }
+        hooks.retain(|_, l| l.as_array().is_none_or(|a| !a.is_empty()));
+    }
+    n
+}
+
+/// Merge the snippet `rcp-claude settings` prints into Claude Code's user settings.
+pub fn merge_claude(target: &mut Value, snippet: &Value) {
+    merge_hooks(target, &snippet["hooks"], "rcp-claude");
+    let o = target.as_object_mut().unwrap();
+    let env = o.entry("env").or_insert_with(|| json!({}));
+    if let (Some(env), Some(add)) = (env.as_object_mut(), snippet["env"].as_object()) {
+        for (k, v) in add {
+            env.insert(k.clone(), v.clone());
+        }
+    }
+    let perms = o.entry("permissions").or_insert_with(|| json!({}));
+    if let Some(perms) = perms.as_object_mut() {
+        let allow = perms.entry("allow").or_insert_with(|| json!([]));
+        if let Some(allow) = allow.as_array_mut() {
+            allow.retain(|r| !ours(r, "rcp-claude"));
+            allow.extend(snippet["permissions"]["allow"].as_array().cloned().unwrap_or_default());
+        }
+    }
+    // A status line the user already has stays theirs.
+    if !o.contains_key("statusLine") {
+        if let Some(s) = snippet.get("statusLine") {
+            o.insert("statusLine".into(), s.clone());
+        }
+    }
+}
+
+pub fn strip_claude(target: &mut Value) -> usize {
+    let mut n = strip_hooks(target, "rcp-claude");
+    if let Some(o) = target.as_object_mut() {
+        if let Some(allow) = o.get_mut("permissions").and_then(|p| p.get_mut("allow")).and_then(Value::as_array_mut) {
+            let before = allow.len();
+            allow.retain(|r| !ours(r, "rcp-claude"));
+            n += before - allow.len();
+        }
+        if o.get("statusLine").is_some_and(|s| ours(s, "rcp-claude")) {
+            o.remove("statusLine");
+            n += 1;
+        }
+        if let Some(env) = o.get_mut("env").and_then(Value::as_object_mut) {
+            env.remove("RCP_HOME");
+        }
+    }
+    n
+}
+
+fn read_json(path: &Path) -> Result<Value, String> {
+    match std::fs::read_to_string(path) {
+        Ok(s) if s.trim().is_empty() => Ok(json!({})),
+        Ok(s) => serde_json::from_str(&s).map_err(|e| format!("{} isn't valid JSON ({e}); fix it and run setup again", path.display())),
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => Ok(Value::Object(Map::new())),
+        Err(e) => Err(format!("can't read {}: {e}", path.display())),
+    }
+}
+
+fn write_json(path: &Path, v: &Value) -> Result<(), String> {
+    if path.exists() {
+        std::fs::copy(path, path.with_extension("json.rcp-backup")).map_err(|e| format!("can't back up {}: {e}", path.display()))?;
+    } else if let Some(d) = path.parent() {
+        std::fs::create_dir_all(d).map_err(|e| e.to_string())?;
+    }
+    let tmp = path.with_extension("json.rcp-tmp");
+    std::fs::write(&tmp, serde_json::to_string_pretty(v).unwrap() + "\n").map_err(|e| e.to_string())?;
+    std::fs::rename(&tmp, path).map_err(|e| e.to_string())
+}
+
+fn adapter_json(bin: &str) -> Result<Value, String> {
+    let out = Command::new(bin_dir().join(bin)).arg("settings").output().map_err(|e| format!("can't run {bin}: {e}. Build the workspace so it sits next to rcp."))?;
+    let text = String::from_utf8_lossy(&out.stdout);
+    // rcp-codex prints a comment, the hooks.json, then other forms; take the first JSON object.
+    let start = text.find('{').ok_or(format!("{bin} settings printed no JSON"))?;
+    let mut de = serde_json::Deserializer::from_str(&text[start..]).into_iter::<Value>();
+    de.next().ok_or(format!("{bin} settings printed no JSON"))?.map_err(|e| e.to_string())
+}
+
+pub fn has(bin: &str) -> bool {
+    Command::new("sh").arg("-c").arg(format!("command -v {bin}")).output().is_ok_and(|o| o.status.success())
+}
+
+pub fn claude(remove: bool) -> Result<String, String> {
+    let path = claude_settings_path();
+    let mut v = read_json(&path)?;
+    if remove {
+        let n = strip_claude(&mut v);
+        write_json(&path, &v)?;
+        return Ok(format!("Claude Code: removed {n} RCP entries from {}", path.display()));
+    }
+    merge_claude(&mut v, &adapter_json("rcp-claude")?);
+    write_json(&path, &v)?;
+    Ok(format!("Claude Code: hooks, bridge permissions and RCP_HOME added to {} (backup beside it)", path.display()))
+}
+
+pub fn codex(remove: bool) -> Result<String, String> {
+    let path = codex_hooks_path();
+    let mut v = read_json(&path)?;
+    if remove {
+        let n = strip_hooks(&mut v, "rcp-codex");
+        write_json(&path, &v)?;
+        return Ok(format!("Codex: removed {n} RCP hooks from {}", path.display()));
+    }
+    merge_hooks(&mut v, &adapter_json("rcp-codex")?["hooks"], "rcp-codex");
+    write_json(&path, &v)?;
+    Ok(format!(
+        "Codex: hooks added to {}. Open Codex and trust them with /hooks (Codex asks you; setup never does). \
+         To let the model save checkpoints from inside Codex's sandbox, add the permission profile from `rcp-codex settings` to config.toml.",
+        path.display()
+    ))
+}
+
+fn plist(rcpd: &Path, home: &Path) -> String {
+    let log = home.join("rcpd.log");
+    format!(
+        r#"<?xml version="1.0" encoding="UTF-8"?>
+<!DOCTYPE plist PUBLIC "-//Apple//DTD PLIST 1.0//EN" "http://www.apple.com/DTDs/PropertyList-1.0.dtd">
+<plist version="1.0">
+<dict>
+  <key>Label</key><string>{LABEL}</string>
+  <key>ProgramArguments</key><array><string>{}</string><string>--home</string><string>{}</string></array>
+  <key>RunAtLoad</key><true/>
+  <key>KeepAlive</key><true/>
+  <key>StandardOutPath</key><string>{}</string>
+  <key>StandardErrorPath</key><string>{}</string>
+</dict>
+</plist>
+"#,
+        rcpd.display(),
+        home.display(),
+        log.display(),
+        log.display()
+    )
+}
+
+fn unit(rcpd: &Path, home: &Path) -> String {
+    format!(
+        "[Unit]\nDescription=RCP runtime (Remember Context Protocol)\n\n[Service]\nExecStart=\"{}\" --home \"{}\"\nRestart=on-failure\n\n[Install]\nWantedBy=default.target\n",
+        rcpd.display(),
+        home.display()
+    )
+}
+
+/// The commands printed next need rcpd answering; wait for its socket briefly.
+fn wait_ready(rcp_home: &Path) {
+    let sock = crate::client::socket_path(rcp_home);
+    for _ in 0..50 {
+        if std::os::unix::net::UnixStream::connect(&sock).is_ok() {
+            return;
+        }
+        std::thread::sleep(std::time::Duration::from_millis(100));
+    }
+}
+
+fn run(cmd: &str, args: &[&str]) -> bool {
+    Command::new(cmd).args(args).status().is_ok_and(|s| s.success())
+}
+
+/// Keep `rcpd` running for this user: a LaunchAgent on macOS, a systemd user unit on Linux.
+pub fn service(rcp_home: &Path, remove: bool) -> Result<String, String> {
+    let rcpd = bin_dir().join("rcpd");
+    if cfg!(target_os = "macos") {
+        let path = home().join("Library/LaunchAgents").join(format!("{LABEL}.plist"));
+        let uid = unsafe { libc::getuid() };
+        let domain = format!("gui/{uid}");
+        let _ = Command::new("launchctl").args(["bootout", &format!("{domain}/{LABEL}")]).output();
+        if remove {
+            let _ = std::fs::remove_file(&path);
+            return Ok("rcpd: stopped, and it no longer starts at login".into());
+        }
+        std::fs::create_dir_all(path.parent().unwrap()).map_err(|e| e.to_string())?;
+        std::fs::create_dir_all(rcp_home).map_err(|e| e.to_string())?;
+        std::fs::write(&path, plist(&rcpd, rcp_home)).map_err(|e| e.to_string())?;
+        if !run("launchctl", &["bootstrap", &domain, &path.to_string_lossy()]) {
+            return Err(format!("launchctl couldn't start {}; try `launchctl bootstrap {domain} {}`", LABEL, path.display()));
+        }
+        wait_ready(rcp_home);
+        Ok(format!("rcpd: running now and at every login ({})", path.display()))
+    } else {
+        let path = home().join(".config/systemd/user/rcpd.service");
+        if remove {
+            let _ = run("systemctl", &["--user", "disable", "--now", "rcpd.service"]);
+            let _ = std::fs::remove_file(&path);
+            return Ok("rcpd: stopped and disabled".into());
+        }
+        std::fs::create_dir_all(path.parent().unwrap()).map_err(|e| e.to_string())?;
+        std::fs::write(&path, unit(&rcpd, rcp_home)).map_err(|e| e.to_string())?;
+        if !(run("systemctl", &["--user", "daemon-reload"]) && run("systemctl", &["--user", "enable", "--now", "rcpd.service"])) {
+            return Err(format!("systemd didn't start it; the unit is at {}. Without systemd, run rcpd yourself.", path.display()));
+        }
+        wait_ready(rcp_home);
+        Ok(format!("rcpd: running now and at every login ({})", path.display()))
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn merge_keeps_other_hooks_and_is_idempotent() {
+        let mut s = json!({"model": "x", "hooks": {"Stop": [{"hooks": [{"type": "command", "command": "mine"}]}]}, "statusLine": {"command": "theirs"}});
+        let snip = json!({"env": {"RCP_HOME": "/h"}, "hooks": {"Stop": [{"hooks": [{"command": "/b/rcp-claude hook"}]}], "SessionStart": [{"hooks": [{"command": "/b/rcp-claude hook"}]}]},
+            "permissions": {"allow": ["Bash(/b/rcp-claude checkpoint:*)"]}, "statusLine": {"command": "/b/rcp-claude statusline"}});
+        merge_claude(&mut s, &snip);
+        merge_claude(&mut s, &snip);
+        assert_eq!(s["hooks"]["Stop"].as_array().unwrap().len(), 2, "theirs kept, ours once");
+        assert_eq!(s["permissions"]["allow"].as_array().unwrap().len(), 1);
+        assert_eq!(s["statusLine"]["command"], "theirs");
+        assert_eq!(s["model"], "x");
+        let n = strip_claude(&mut s);
+        assert_eq!(n, 3);
+        assert_eq!(s["hooks"]["Stop"].as_array().unwrap().len(), 1);
+        assert!(s["hooks"].get("SessionStart").is_none());
+        assert!(s["env"].get("RCP_HOME").is_none());
+    }
+}
+
+pub const BINS: [&str; 5] = ["rcp", "rcpd", "rcp-claude", "rcp-codex", "rcp-probe"];
+
+/// Link the binaries into ~/.local/bin, so `rcp` works in any terminal. Links that point
+/// somewhere other than these binaries are left alone.
+pub fn link_bins(remove: bool) -> Result<String, String> {
+    let dir = home().join(".local/bin");
+    let src = bin_dir();
+    let mut done = vec![];
+    for b in BINS {
+        let to = dir.join(b);
+        let from = src.join(b);
+        let mine = std::fs::read_link(&to).is_ok_and(|t| t == from);
+        if remove {
+            if mine {
+                std::fs::remove_file(&to).map_err(|e| e.to_string())?;
+                done.push(b);
+            }
+            continue;
+        }
+        if !from.exists() || mine {
+            continue;
+        }
+        if to.symlink_metadata().is_ok() {
+            return Err(format!("{} already exists and isn't RCP's; remove it or put {} on your PATH", to.display(), src.display()));
+        }
+        std::fs::create_dir_all(&dir).map_err(|e| e.to_string())?;
+        std::os::unix::fs::symlink(&from, &to).map_err(|e| e.to_string())?;
+        done.push(b);
+    }
+    let on_path = std::env::var("PATH").unwrap_or_default().split(':').any(|p| Path::new(p) == dir);
+    let verb = if remove { "unlinked" } else { "linked" };
+    let mut msg = if done.is_empty() { format!("commands: already in {}", dir.display()) } else { format!("commands: {verb} {} in {}", done.join(", "), dir.display()) };
+    if !remove && !on_path {
+        msg.push_str(&format!(". Add it to your PATH: echo 'export PATH=\"$HOME/.local/bin:$PATH\"' >> ~/.zshrc"));
+    }
+    Ok(msg)
+}

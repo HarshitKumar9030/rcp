@@ -27,7 +27,7 @@ fn main() {
                 return;
             }
             "-h" | "--help" => {
-                println!("usage: rcpd [--home DIR] [--socket PATH] [--mock-pier-dir DIR] [--fake-clock FILE] [--verbose]\n\nRuns in the foreground. Defaults: home $RCP_HOME or ~/.rcp; socket $RCP_SOCKET or <home>/rcp.sock.\nNo Pier sink unless --mock-pier-dir is given (mock only: nothing leaves the machine).");
+                println!("usage: rcpd [--home DIR] [--socket PATH] [--mock-pier-dir DIR] [--fake-clock FILE] [--verbose]\n\nRuns in the foreground. Defaults: home $RCP_HOME or ~/.rcp; socket $RCP_SOCKET or <home>/rcp.sock.\nPier sync needs `rcp pier login` and is off per project until `rcp project sync on`.\n`rcp setup service` keeps rcpd running at login.");
                 return;
             }
             o => die(&format!("unknown argument {o}")),
