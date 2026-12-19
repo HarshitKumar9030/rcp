@@ -1,0 +1,43 @@
+name: Bug report
+description: Something in rcpd, the rcp CLI or an adapter behaves wrongly
+labels: [bug]
+body:
+  - type: markdown
+    attributes:
+      value: |
+        Thanks for reporting. Please do not paste your `user.token`, memory text you consider private, or anything from `$RCP_HOME` you would not share publicly.
+        Security issues: see SECURITY.md instead of opening an issue.
+  - type: dropdown
+    id: component
+    attributes:
+      label: Component
+      options: [rcpd (runtime), rcp (user CLI), rcp-claude (Claude Code adapter), rcp-codex (Codex adapter), rcp-probe, SPEC / schema, demo scripts]
+    validations:
+      required: true
+  - type: textarea
+    id: what
+    attributes:
+      label: What happened, and what did you expect?
+    validations:
+      required: true
+  - type: textarea
+    id: repro
+    attributes:
+      label: Steps to reproduce
+      description: Ideally commands against an isolated `RCP_HOME=$(mktemp -d)`.
+      render: bash
+    validations:
+      required: true
+  - type: textarea
+    id: versions
+    attributes:
+      label: Versions
+      description: Output of `rcpd --version`, and the agent CLI version (`claude --version` / `codex --version`) if relevant. OS and architecture.
+    validations:
+      required: true
+  - type: textarea
+    id: logs
+    attributes:
+      label: Logs
+      description: rcpd output (run with `--verbose`) or hook stderr, redacted as needed.
+      render: text

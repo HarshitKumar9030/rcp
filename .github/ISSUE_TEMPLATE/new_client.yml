@@ -1,0 +1,23 @@
+name: New agent client / adapter
+description: Request or propose support for another agent CLI or IDE
+labels: [adapter]
+body:
+  - type: input
+    id: client
+    attributes:
+      label: Client and version
+      placeholder: e.g. some-agent-cli 1.4.0
+    validations:
+      required: true
+  - type: textarea
+    id: lifecycle
+    attributes:
+      label: Lifecycle surface
+      description: Which hooks or events does it expose (session start, compaction, subagent start/stop, prompt submit, stop)? Can a hook inject context into the model? Link the docs.
+    validations:
+      required: true
+  - type: textarea
+    id: boundary
+    attributes:
+      label: Known boundaries
+      description: Sandboxing, hook trust, missing events, anything that limits what RCP can do there.

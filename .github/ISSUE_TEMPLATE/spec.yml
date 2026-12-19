@@ -1,0 +1,24 @@
+name: Protocol / spec change
+description: Propose a change to the RCP wire contract (SPEC.md, schemas)
+labels: [spec]
+body:
+  - type: textarea
+    id: change
+    attributes:
+      label: Proposed change
+      description: Methods, fields or semantics affected, with a request/response example.
+    validations:
+      required: true
+  - type: textarea
+    id: why
+    attributes:
+      label: Why
+    validations:
+      required: true
+  - type: dropdown
+    id: compat
+    attributes:
+      label: Compatibility
+      options: [Additive (backwards compatible), Breaking (needs a new protocol version), Not sure]
+    validations:
+      required: true
