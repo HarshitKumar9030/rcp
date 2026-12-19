@@ -260,13 +260,57 @@ checkpoint. Events of kind `turn` are counted: `sessions/get` returns
 checkpoint at a natural boundary rather than relying on the user to prompt for
 it. `events/list` (`project_id` or `session_id`) returns the evidence in order.
 
-### sync/status, sync/flush
+### sync/status, sync/flush, sync/pull
 
 Sinks are optional and opt-in per project (`projects/setSync`, user role). A
 checkpoint is queued only if its project had sync enabled when it was appended.
 `sync/flush` delivers pending items, keyed by checkpoint ID so retries are
 idempotent. With no sink configured it returns `{"sink":"absent"}` and items stay
 pending. The runtime never flushes on its own.
+
+```json
+→ {"method":"sync/flush","params":{"project_id":"prj_9f…"}}
+← {"result":{"sink":"pier","delivered":1,"already_had":0,"failed":0}}
+→ {"method":"sync/status","params":{"project_id":"prj_9f…"}}
+← {"result":{"enabled":true,"sink":"pier","pending":0,"confirmed":4,"last_error":null,"pulled_at":"2026-12-19T11:37:58Z"}}
+```
+
+A failed delivery stays `pending` with `last_error` and is retried at the next flush.
+`already_had` covers a retry after a lost acknowledgment, and a sink that already
+holds a newer checkpoint from the same session (which supersedes the retried one).
+
+`sync/pull` (`project_id`) fetches the project's shared state from the sink into a
+local snapshot. It does nothing unless sync is on for the project. `context/recall`
+then carries it as `packet.pier`:
+
+```json
+"pier": {"from":"pier","authority":"shared_state_not_user_confirmed","fetched_at":"…","text":"…","truncated":false}
+```
+
+`pier` is `null` when sync is off or nothing was pulled. It is never an instruction
+or a confirmed memory; clients MUST present it as data from other agents (the
+reference renderer quotes it line by line). It counts against `budget_chars` after
+instructions, the checkpoint and commitments.
+
+#### The Pier sink (informative)
+
+The reference runtime's real sink delivers to Pier (`https://getpier.dev`, or another
+URL) over HTTPS:
+
+* Credentials live in `$RCP_HOME/pier.json` (mode `0600`), written only by the user's
+  CLI (`rcp pier login`). Adapters never read or receive the key. RCP's core path
+  needs no Pier account.
+* `rcp pier link <pier-project>` maps an RCP project to a Pier project (a name or git
+  remote); unlinked projects use the RCP project name.
+* A checkpoint is sent as `POST /api/v1/context/{project}/checkpoint` with
+  `session = "rcp-<session id>"`, `seq = revision` and a content `hash` of the
+  checkpoint ID and payload. `decisions` and `tried` go both as text (with
+  "(no reason recorded)" where the reason is unknown) and structured under
+  `data.rcp`, where an unknown reason stays `null`. Pier replies `saved`, `unchanged`
+  or `stale`, each with a `receipt`; the last two map to `already_had`.
+* Pier keeps the newest checkpoint per session, so a later checkpoint replaces an
+  earlier one in Pier's view. RCP's local record keeps every checkpoint.
+* `sync/pull` reads `GET /api/v1/context/{project}?format=md`.
 
 ## 4. Conformance notes for clients
 

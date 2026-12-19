@@ -183,6 +183,24 @@ sandbox permission profile. It never trusts hooks for you.
   the proxy, `curl` gets a 403 and the socket works. `sandbox_mode` or
   `--sandbox` override this profile.
 
+## Sync with Pier (optional)
+
+RCP works fully on one machine with no account. [Pier](https://getpier.dev/rcp)
+is a hosted place to keep the same memory across machines, and to share it with agents
+RCP has no adapter for (Cursor, Copilot, Gemini CLI, ChatGPT, Grok: they reach Pier
+over MCP).
+
+```sh
+rcp pier login                       # paste a key from getpier.dev/app/keys (shared-context scopes)
+rcp pier link github.com/you/repo    # which Pier project this repo syncs to
+rcp project sync on                  # nothing leaves the machine until you do this
+```
+
+From then on the Stop hook delivers new checkpoints to Pier, and SessionStart pulls
+Pier's latest state for the project, shown to the agent as **from Pier, not
+confirmed by you**. `rcp sync status` shows what's pending, the last error and the
+last pull. `rcp pier logout` removes the key; queued checkpoints stay local.
+
 ## Usage limits
 
 RCP cannot query or raise a vendor's limits. It reads what each CLI already
@@ -218,6 +236,9 @@ What the adapter does:
   uid the protocol separates authority but cannot enforce it against a hostile local
   process.
 - With sync off (the default) nothing is queued or delivered anywhere.
+- A Pier key reaches RCP only through `rcp pier login`, which you run. It is stored in
+  `$RCP_HOME/pier.json` (`0600`) and is never shown to agents, printed or logged. Use a
+  key with only the two shared-context scopes, locked to one project.
 
 See [SECURITY.md](SECURITY.md) to report a vulnerability.
 
@@ -273,8 +294,8 @@ scripts/bench.sh       latency of the hook paths
 ## Status
 
 RCP is an early **v0** (protocol 0.1). The wire contract may still change before
-1.0; breaking changes will bump the protocol version. Pier sync ships as a mock
-sink only. Contributions are welcome. Start with [CONTRIBUTING.md](CONTRIBUTING.md).
+1.0; breaking changes will bump the protocol version. Pier sync delivers
+checkpoints to Pier and pulls shared state back, per project, when you turn it on. Contributions are welcome. Start with [CONTRIBUTING.md](CONTRIBUTING.md).
 
 ## License
 

@@ -150,6 +150,11 @@ fn handle(c: &mut Client, event: &str, input: &Value) -> Res {
                 "clear" => "session.clear",
                 _ => "session.start",
             };
+            // Projects with Pier sync on: refresh Pier's shared state first, so work done on another
+            // machine shows up. Best effort; a slow or absent Pier never blocks the session.
+            if let Some(pid) = sess["project_id"].as_str() {
+                let _ = c.call("sync/pull", json!({"project_id": pid}));
+            }
             let r = c.call("context/recall", json!({"session_id": sid, "event": ev, "record_presentation": true}))?;
             let mut text = render_packet(&r["packet"], Some(&profile().bridge_cmd()));
             if let Some(u) = usage_check(c, sid, input) {

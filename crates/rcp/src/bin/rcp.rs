@@ -5,6 +5,8 @@ use rcp_core::client::{default_home, socket_path, Client};
 use rcp_core::render::render_packet;
 use rcp_core::time::{fmt_time, parse_time};
 use serde_json::{json, Value};
+use rcp_core::sink::{PierConfig, PierHttp, DEFAULT_PIER_URL};
+use std::io::{BufRead, Write};
 use std::time::Duration;
 
 const USAGE: &str = "usage: rcp [--json] <command>
@@ -26,7 +28,11 @@ const USAGE: &str = "usage: rcp [--json] <command>
   checkpoints [--session S | --path P] [--limit N]
   recall --session S --event E              what a client would be given (read-only)
   handoff-ref --session S                   single-use reference for launching a separate session
-  sync <status|flush> [--path P]
+  sync <status|flush|pull> [--path P]
+
+  pier login [--url URL]                    paste a Pier API key (stored in $RCP_HOME/pier.json, 0600)
+  pier link <pier-project> [--path P | --project ID]   which Pier project this RCP project syncs to
+  pier status | pier logout
   call <method> [json-params]               raw request with the user role
 
 scope: [--audience all|main|delegated|session] [--agent-type T] [--session S]
@@ -154,8 +160,23 @@ fn main() {
         println!("{USAGE}");
         return;
     };
+    if cmd == "pier" && a.pos.get(1).map(String::as_str) != Some("link") {
+        return pier(&a);
+    }
     let mut c = connect();
     let out: Value = match cmd.as_str() {
+        "pier" => {
+            let name = a.pos.get(2).cloned().unwrap_or_else(|| die("pier link <pier-project>  (a project name or git remote in Pier)"));
+            let pid = project_id(&mut c, &a);
+            let home = default_home();
+            let mut cfg = PierConfig::load(&home).unwrap_or_else(|e| die(&e.to_string())).unwrap_or_else(|| die("sign in first: rcp pier login"));
+            cfg.projects.insert(pid.clone(), name.clone());
+            cfg.save(&home).unwrap_or_else(|e| die(&e.to_string()));
+            let st = call(&mut c, "sync/status", json!({"project_id": pid}));
+            let on = st["enabled"] == json!(true);
+            println!("Linked {pid} to Pier project {name}.{}", if on { "" } else { " Sync is off: nothing is sent until you run `rcp project sync on`." });
+            return;
+        }
         "status" => {
             let d = call(&mut c, "rcp/discover", json!({}));
             let p = call(&mut c, "projects/list", json!({}));
@@ -249,7 +270,8 @@ fn main() {
             match a.pos.get(1).map(String::as_str) {
                 Some("status") => call(&mut c, "sync/status", json!({"project_id": pid})),
                 Some("flush") => call(&mut c, "sync/flush", json!({"project_id": pid})),
-                _ => die("sync status|flush"),
+                Some("pull") => call(&mut c, "sync/pull", json!({"project_id": pid})),
+                _ => die("sync status|flush|pull"),
             }
         }
         "call" => {
@@ -279,5 +301,75 @@ fn main() {
         ms.iter().for_each(print_mem);
     } else {
         println!("{}", serde_json::to_string_pretty(&out).unwrap_or_default());
+    }
+}
+
+/// Read one line from the terminal without echoing it (falls back to plain stdin when piped).
+fn read_secret(prompt: &str) -> String {
+    let fd = 0;
+    // SAFETY: termios is plain data; we only flip ECHO on stdin and restore it.
+    let mut t: libc::termios = unsafe { std::mem::zeroed() };
+    let tty = unsafe { libc::isatty(fd) } == 1 && unsafe { libc::tcgetattr(fd, &mut t) } == 0;
+    if tty {
+        eprint!("{prompt}");
+        let _ = std::io::stderr().flush();
+        let mut quiet = t;
+        quiet.c_lflag &= !libc::ECHO;
+        unsafe { libc::tcsetattr(fd, libc::TCSANOW, &quiet) };
+    }
+    let mut line = String::new();
+    let _ = std::io::stdin().lock().read_line(&mut line);
+    if tty {
+        unsafe { libc::tcsetattr(fd, libc::TCSANOW, &t) };
+        eprintln!();
+    }
+    line.trim().to_string()
+}
+
+/// `rcp pier login|status|logout`: the only way a Pier key reaches RCP. Runs as the user,
+/// writes $RCP_HOME/pier.json (0600) directly, and never prints the key.
+fn pier(a: &Args) {
+    let home = default_home();
+    match a.pos.get(1).map(String::as_str) {
+        Some("login") => {
+            let url = a.flag("url").unwrap_or(DEFAULT_PIER_URL).trim_end_matches('/').to_string();
+            if !(url.starts_with("https://") || url.starts_with("http://localhost") || url.starts_with("http://127.0.0.1")) {
+                die("the Pier URL must be https (or http://localhost for a local server)");
+            }
+            eprintln!("Create a key at {url}/app/keys with the two Shared context scopes (lock it to one project if you like).");
+            let key = read_secret("Paste the key: ");
+            if !key.starts_with("pier_") {
+                die("that doesn't look like a Pier API key (they start with pier_)");
+            }
+            let mut cfg = PierConfig::load(&home).ok().flatten().unwrap_or_default();
+            cfg.url = url;
+            cfg.key = key;
+            let who = PierHttp::new(cfg.clone()).whoami().unwrap_or_else(|e| die(&e));
+            let scopes: Vec<&str> = who["scopes"].as_array().map(|v| v.iter().filter_map(Value::as_str).collect()).unwrap_or_default();
+            if !scopes.contains(&"context:write") {
+                die("this key can't write shared context. Give it the context:read and context:write scopes.");
+            }
+            cfg.save(&home).unwrap_or_else(|e| die(&e.to_string()));
+            println!(
+                "Signed in to {} as key \"{}\"{}. Nothing is sent until you turn sync on for a project: rcp project sync on",
+                cfg.url,
+                who["name"].as_str().unwrap_or("?"),
+                who["project"].as_str().map(|p| format!(", locked to {p}")).unwrap_or_default()
+            );
+        }
+        Some("status") => match PierConfig::load(&home).unwrap_or_else(|e| die(&e.to_string())) {
+            None => println!("Not signed in to Pier. RCP works fully without it; run `rcp pier login` to sync."),
+            Some(c) => {
+                println!("Pier: {} (key {}…)", c.url, c.key.chars().take(14).collect::<String>());
+                for (pid, name) in &c.projects {
+                    println!("  {pid} -> {name}");
+                }
+            }
+        },
+        Some("logout") => {
+            let gone = PierConfig::remove(&home).unwrap_or_else(|e| die(&e.to_string()));
+            println!("{}", if gone { "Signed out. Queued checkpoints stay saved locally." } else { "Not signed in." });
+        }
+        _ => die("pier login|link|status|logout"),
     }
 }

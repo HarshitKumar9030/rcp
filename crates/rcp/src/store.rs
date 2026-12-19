@@ -6,7 +6,7 @@
 
 use crate::error::{code, RpcError};
 use crate::ids::new_id;
-use crate::sink::{Delivery, MockPier};
+use crate::sink::{Delivery, Sink, Target};
 use crate::time::{fmt_time, parse_time, Clock};
 use crate::{EVENTS, PROTOCOL_VERSION};
 use rusqlite::{params, Connection, OptionalExtension, Row, TransactionBehavior};
@@ -45,6 +45,7 @@ CREATE INDEX IF NOT EXISTS checkpoints_project ON checkpoints(project_id, create
 CREATE TABLE IF NOT EXISTS events(id INTEGER PRIMARY KEY, project_id TEXT, session_id TEXT, client TEXT NOT NULL, kind TEXT NOT NULL, gap INTEGER NOT NULL, detail_json TEXT, occurred_at INTEGER NOT NULL, recorded_at INTEGER NOT NULL);
 CREATE INDEX IF NOT EXISTS events_session ON events(session_id, gap);
 CREATE TABLE IF NOT EXISTS outbox(checkpoint_id TEXT NOT NULL, sink TEXT NOT NULL, project_id TEXT NOT NULL, status TEXT NOT NULL, attempts INTEGER NOT NULL DEFAULT 0, last_error TEXT, updated_at INTEGER NOT NULL, confirmed_at INTEGER, receipt TEXT, PRIMARY KEY(checkpoint_id, sink));
+CREATE TABLE IF NOT EXISTS pier_snapshots(project_id TEXT PRIMARY KEY REFERENCES projects(id), body TEXT NOT NULL, fetched_at INTEGER NOT NULL, last_error TEXT, tried_at INTEGER NOT NULL);
 INSERT OR IGNORE INTO meta(key, value) VALUES ('schema_version', '1');
 "#;
 
@@ -275,11 +276,11 @@ fn validate_id(id: &str, field: &str) -> Result<(), RpcError> {
 pub struct Store {
     conn: Connection,
     clock: Clock,
-    sink: Option<MockPier>,
+    sink: Option<Sink>,
 }
 
 impl Store {
-    pub fn open(path: &Path, clock: Clock, sink: Option<MockPier>) -> Result<Self, RpcError> {
+    pub fn open(path: &Path, clock: Clock, sink: Option<Sink>) -> Result<Self, RpcError> {
         let conn = Connection::open(path)?;
         conn.pragma_update(None, "journal_mode", "WAL")?;
         conn.pragma_update(None, "synchronous", "FULL")?;
@@ -291,7 +292,11 @@ impl Store {
     }
 
     pub fn sink_configured(&self) -> bool {
-        self.sink.is_some()
+        self.sink_kind() != "absent"
+    }
+
+    pub fn sink_kind(&self) -> &'static str {
+        self.sink.as_ref().map_or("absent", Sink::kind)
     }
 
     /// Dispatch one method. Unknown methods return METHOD_NOT_FOUND.
@@ -324,6 +329,7 @@ impl Store {
             "events/list" => self.events_list(params),
             "sync/status" => self.sync_status(params),
             "sync/flush" => self.sync_flush(params),
+            "sync/pull" => self.sync_pull(params),
             _ => Err(RpcError::new(code::METHOD_NOT_FOUND, format!("method not found: {method}"))),
         }
     }
@@ -342,7 +348,7 @@ impl Store {
                 "delta_recall": true,
                 "handoff_refs": true,
                 "roles": ["bridge", "user"],
-                "sinks": {"pier": if self.sink.is_some() { "mock" } else { "absent" }},
+                "sinks": {"pier": self.sink_kind()},
                 "fake_clock": self.clock.is_fake(),
             }
         })
@@ -1237,6 +1243,30 @@ impl Store {
         }
         let pending: i64 = tx.query_row("SELECT COUNT(*) FROM drafts WHERE project_id=?1 AND state='pending'", [&project_id], |r| r.get(0))?;
 
+        // Pier's shared state, when sync is on and a pull has run: shown as from Pier, never as authority.
+        let mut pier = Value::Null;
+        let snap: Option<(String, i64)> = tx
+            .query_row(
+                "SELECT ps.body, ps.fetched_at FROM pier_snapshots ps JOIN sync_policies sp ON sp.project_id=ps.project_id AND sp.sink='pier' AND sp.enabled=1 WHERE ps.project_id=?1",
+                [&project_id],
+                |r| Ok((r.get(0)?, r.get(1)?)),
+            )
+            .optional()?;
+        if let Some((body, at)) = snap {
+            let room = budget.saturating_sub(used);
+            if room >= 400 {
+                let text: String = body.chars().take(room - 200).collect();
+                let cut = text.len() < body.len();
+                if cut {
+                    complete = false;
+                }
+                pier = json!({"from": "pier", "authority": "shared_state_not_user_confirmed", "fetched_at": fmt_time(at), "text": text, "truncated": cut});
+            } else {
+                complete = false;
+                references.push(json!({"type": "pier_snapshot", "reason": "over_budget"}));
+            }
+        }
+
         if a.record_presentation {
             for c in &com_out {
                 tx.execute(
@@ -1253,7 +1283,7 @@ impl Store {
         tx.commit()?;
         Ok(json!({"unchanged": false, "packet": {
             "session": session_json(&s), "event": a.event, "bound": true, "project_id": project_id,
-            "instructions": inst_out, "commitments": com_out, "checkpoint": checkpoint,
+            "instructions": inst_out, "commitments": com_out, "checkpoint": checkpoint, "pier": pier,
             "references": references, "withdrawn": withdrawn, "deferred_commitments": deferred,
             "pending_proposals": pending, "gaps": gaps, "complete": complete, "generated_at": fmt_time(now),
         }}))
@@ -1522,35 +1552,65 @@ impl Store {
         };
         Ok(json!({
             "project_id": a.project_id, "enabled": proj["sync"]["pier"],
-            "sink": if self.sink.is_some() { "mock" } else { "absent" },
+            "sink": self.sink_kind(),
             "pending": count("pending")?, "confirmed": count("confirmed")?,
+            "last_error": self.conn.query_row(
+                "SELECT last_error FROM outbox WHERE project_id=?1 AND sink='pier' AND status='pending' AND last_error IS NOT NULL ORDER BY updated_at DESC LIMIT 1",
+                [&a.project_id], |r| r.get::<_, String>(0)).optional()?,
+            "pulled_at": self.conn.query_row("SELECT fetched_at FROM pier_snapshots WHERE project_id=?1", [&a.project_id], |r| r.get::<_, i64>(0)).optional()?.map(fmt_time),
         }))
     }
 
     /// Deliver pending outbox items for projects whose pier sync is enabled. Never
     /// called implicitly by the runtime; a client (e.g. the adapter at Stop) asks.
+    /// The server runs the three steps with the store unlocked during delivery.
     fn sync_flush(&mut self, params: Value) -> R {
+        let plan = self.flush_plan(params)?;
+        let Some((sink, items)) = plan else { return Ok(Self::no_sink()) };
+        let results = items.into_iter().map(|(cid, t, payload)| { let r = sink.deliver(&cid, &t, &payload); (cid, r) }).collect();
+        self.flush_record(sink.kind(), results)
+    }
+
+    pub fn no_sink() -> Value {
+        json!({"sink": "absent", "delivered": 0, "already_had": 0, "failed": 0, "note": "no sink configured; checkpoints stay saved locally and pending. Run `rcp pier login` to deliver to Pier."})
+    }
+
+    /// Step 1 of a flush: what to deliver, and where. None when no sink is configured.
+    #[allow(clippy::type_complexity)]
+    pub fn flush_plan(&self, params: Value) -> Result<Option<(Sink, Vec<(String, Target, Value)>)>, RpcError> {
         #[derive(Deserialize)]
         struct P {
             project_id: Option<String>,
         }
-        let a: P = p(params)?;
-        let Some(sink) = self.sink.clone() else {
-            return Ok(json!({"sink": "absent", "delivered": 0, "already_had": 0, "failed": 0, "note": "no sink configured; checkpoints stay saved locally and pending"}));
-        };
-        let items: Vec<(String, String)> = {
+        let a: P = p(if params.is_null() { json!({}) } else { params })?;
+        let Some(sink) = self.sink.clone().filter(|s| s.kind() != "absent") else { return Ok(None) };
+        let rows: Vec<(String, String, String, String)> = {
             let mut stmt = self.conn.prepare_cached(
-                "SELECT o.checkpoint_id, o.project_id FROM outbox o JOIN sync_policies sp ON sp.project_id=o.project_id AND sp.sink=o.sink
-                 WHERE o.sink='pier' AND o.status='pending' AND sp.enabled=1 AND (?1 IS NULL OR o.project_id=?1) ORDER BY o.updated_at",
+                "SELECT o.checkpoint_id, o.project_id, pr.name, COALESCE(se.client, 'agent') FROM outbox o
+                   JOIN sync_policies sp ON sp.project_id=o.project_id AND sp.sink=o.sink
+                   JOIN projects pr ON pr.id=o.project_id
+                   LEFT JOIN checkpoints c ON c.id=o.checkpoint_id LEFT JOIN sessions se ON se.id=c.session_id
+                 WHERE o.sink='pier' AND o.status='pending' AND sp.enabled=1 AND (?1 IS NULL OR o.project_id=?1)
+                 ORDER BY c.created_at, c.revision LIMIT 50",
             )?;
-            let v = stmt.query_map([&a.project_id], |r| Ok((r.get(0)?, r.get(1)?)))?.collect::<Result<_, _>>()?;
+            let v = stmt.query_map([&a.project_id], |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?, r.get(3)?)))?.collect::<Result<_, _>>()?;
             v
         };
+        let mut items = vec![];
+        for (cid, pid, name, client) in rows {
+            if let Some(payload) = Self::checkpoint_json(&self.conn, &cid)? {
+                items.push((cid, Target { project: sink.project_name(&pid, &name), client }, payload));
+            }
+        }
+        Ok(Some((sink, items)))
+    }
+
+    /// Step 3 of a flush: record what each delivery returned.
+    pub fn flush_record(&mut self, kind: &str, results: Vec<(String, Result<Delivery, String>)>) -> R {
         let (mut delivered, mut had, mut failed) = (0, 0, 0);
-        for (cid, _pid) in items {
+        let mut last_error = None;
+        for (cid, res) in results {
             let now = self.clock.now_ms();
-            let Some(payload) = Self::checkpoint_json(&self.conn, &cid)? else { continue };
-            let res = sink.deliver(&cid, &payload);
             let (status, receipt, err) = match res {
                 Ok(Delivery::Accepted(r)) => {
                     delivered += 1;
@@ -1562,7 +1622,8 @@ impl Store {
                 }
                 Err(e) => {
                     failed += 1;
-                    ("pending", None, Some(e.to_string()))
+                    last_error = Some(e.clone());
+                    ("pending", None, Some(e))
                 }
             };
             self.conn.execute(
@@ -1571,7 +1632,60 @@ impl Store {
                 params![status, receipt, err, now, cid],
             )?;
         }
-        Ok(json!({"sink": "mock", "delivered": delivered, "already_had": had, "failed": failed}))
+        let mut out = json!({"sink": kind, "delivered": delivered, "already_had": had, "failed": failed});
+        if let Some(e) = last_error {
+            out["last_error"] = json!(e);
+        }
+        Ok(out)
+    }
+
+    /// Fetch the project's shared state from Pier into a local snapshot, which recall shows
+    /// as "from Pier", never as user-confirmed. Only for projects with sync on.
+    fn sync_pull(&mut self, params: Value) -> R {
+        let Some((sink, pid, target)) = self.pull_plan(params)? else {
+            return Ok(json!({"pulled": false, "reason": "sync is off for this project, or no sink is configured"}));
+        };
+        let res = sink.pull(&target);
+        self.pull_record(&pid, res)
+    }
+
+    pub fn pull_plan(&self, params: Value) -> Result<Option<(Sink, String, Target)>, RpcError> {
+        #[derive(Deserialize)]
+        struct P {
+            project_id: String,
+        }
+        let a: P = p(params)?;
+        let Some(sink) = self.sink.clone().filter(|s| s.kind() != "absent") else { return Ok(None) };
+        let row: Option<String> = self
+            .conn
+            .query_row(
+                "SELECT pr.name FROM projects pr JOIN sync_policies sp ON sp.project_id=pr.id AND sp.sink='pier' AND sp.enabled=1 WHERE pr.id=?1",
+                [&a.project_id],
+                |r| r.get(0),
+            )
+            .optional()?;
+        let Some(name) = row else { return Ok(None) };
+        Ok(Some((sink.clone(), a.project_id.clone(), Target { project: sink.project_name(&a.project_id, &name), client: "rcp".into() })))
+    }
+
+    pub fn pull_record(&mut self, project_id: &str, res: Result<Option<String>, String>) -> R {
+        let now = self.clock.now_ms();
+        match res {
+            Ok(Some(body)) => {
+                let body: String = body.chars().take(16_000).collect();
+                self.conn.execute(
+                    "INSERT INTO pier_snapshots(project_id, body, fetched_at, last_error, tried_at) VALUES (?1,?2,?3,NULL,?3)
+                     ON CONFLICT(project_id) DO UPDATE SET body=excluded.body, fetched_at=excluded.fetched_at, last_error=NULL, tried_at=excluded.tried_at",
+                    params![project_id, body, now],
+                )?;
+                Ok(json!({"pulled": true, "chars": body.len(), "fetched_at": fmt_time(now)}))
+            }
+            Ok(None) => Ok(json!({"pulled": false, "reason": "the sink has no shared state to offer"})),
+            Err(e) => {
+                self.conn.execute("UPDATE pier_snapshots SET last_error=?2, tried_at=?3 WHERE project_id=?1", params![project_id, e, now])?;
+                Ok(json!({"pulled": false, "error": e}))
+            }
+        }
     }
 }
 

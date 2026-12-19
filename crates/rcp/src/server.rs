@@ -1,7 +1,7 @@
 //! Foreground runtime: newline-delimited JSON-RPC 2.0 over a private Unix socket.
 
 use crate::error::{code, RpcError};
-use crate::sink::MockPier;
+use crate::sink::{MockPier, Sink};
 use crate::store::{Role, Store};
 use crate::time::Clock;
 use crate::PROTOCOL_VERSION;
@@ -87,11 +87,14 @@ pub fn run(cfg: Config) -> std::io::Result<()> {
     }
 
     let user_token = ensure_user_token(&cfg.home)?;
+    // The mock (tests) when asked for; otherwise the real Pier sink, which stays absent until
+    // the user signs in with `rcp pier login` and delivers only projects with sync on.
     let sink = match &cfg.mock_pier_dir {
-        Some(d) => Some(MockPier::new(d.clone())?),
-        None => None,
+        Some(d) => Sink::Mock(MockPier::new(d.clone())?),
+        None => Sink::Pier { home: cfg.home.clone() },
     };
-    let store = Store::open(&cfg.home.join("rcp.db"), cfg.clock.clone(), sink)
+    let sink_kind = sink.kind();
+    let store = Store::open(&cfg.home.join("rcp.db"), cfg.clock.clone(), Some(sink))
         .map_err(|e| std::io::Error::other(e.to_string()))?;
 
     if cfg.socket.exists() {
@@ -111,7 +114,7 @@ pub fn run(cfg: Config) -> std::io::Result<()> {
         env!("CARGO_PKG_VERSION"),
         cfg.socket.display(),
         cfg.home.join("rcp.db").display(),
-        if cfg.mock_pier_dir.is_some() { "mock" } else { "absent" }
+        if sink_kind == "absent" { "absent (run `rcp pier login`)" } else { sink_kind }
     );
     let me = unsafe { libc::geteuid() };
     for conn in listener.incoming() {
@@ -157,6 +160,8 @@ fn serve(stream: UnixStream, sh: &Shared) -> std::io::Result<()> {
                         let params = req.get("params").cloned().unwrap_or(Value::Null);
                         if m == "rcp/hello" {
                             hello(params, sh, &mut role)
+                        } else if m == "sync/flush" || m == "sync/pull" {
+                            network(m, params, sh)
                         } else {
                             sh.store.lock().unwrap_or_else(|p| p.into_inner()).handle(m, params, role)
                         }
@@ -183,6 +188,25 @@ fn serve(stream: UnixStream, sh: &Shared) -> std::io::Result<()> {
         let mut out = serde_json::to_vec(&resp).unwrap_or_default();
         out.push(b'\n');
         writer.write_all(&out)?;
+    }
+}
+
+/// Flush and pull reach the network, so the store is unlocked while they wait: plan under
+/// the lock, talk to the sink without it, then record under the lock again.
+fn network(method: &str, params: Value, sh: &Shared) -> Result<Value, RpcError> {
+    let lock = || sh.store.lock().unwrap_or_else(|p| p.into_inner());
+    if method == "sync/flush" {
+        let plan = lock().flush_plan(params)?;
+        let Some((sink, items)) = plan else { return Ok(Store::no_sink()) };
+        let results = items.into_iter().map(|(cid, t, payload)| { let r = sink.deliver(&cid, &t, &payload); (cid, r) }).collect();
+        lock().flush_record(sink.kind(), results)
+    } else {
+        let plan = lock().pull_plan(params)?;
+        let Some((sink, pid, target)) = plan else {
+            return Ok(json!({"pulled": false, "reason": "sync is off for this project, or no sink is configured"}));
+        };
+        let res = sink.pull(&target);
+        lock().pull_record(&pid, res)
     }
 }
 
