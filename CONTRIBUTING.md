@@ -69,7 +69,7 @@ required for most PRs.
 
 ## Reporting issues
 
-Use the issue templates. For security problems, follow [SECURITY.md](SECURITY.md).
+Use the issue templates. For security problems, follow [SECURITY.md](SECURITY.md). Everyone taking part is expected to follow the [Code of Conduct](CODE_OF_CONDUCT.md).
 
 ## License
 
