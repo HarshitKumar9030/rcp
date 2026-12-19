@@ -1,0 +1,9 @@
+[package]
+name = "rcp-probe"
+description = "Minimal independent RCP client written only against SPEC.md (no rcp crate imports)"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+
+[dependencies]
+serde_json = "1"

@@ -1,6 +1,6 @@
 [workspace]
 resolver = "2"
-members = ["crates/rcp"]
+members = ["crates/rcp", "crates/rcp-probe"]
 
 [workspace.package]
 version = "0.1.0"
