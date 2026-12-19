@@ -1,0 +1,159 @@
+{
+  "$schema": "https://json-schema.org/draft/2020-12/schema",
+  "$id": "https://github.com/pier/rcp/schemas/rcp-0.1.schema.json",
+  "title": "RCP 0.1 wire records",
+  "description": "Shapes used in RCP 0.1 requests and responses. See SPEC.md for semantics. Unknown fields must be ignored by receivers.",
+  "$defs": {
+    "id": {"type": "string", "pattern": "^[A-Za-z0-9_.:-]{1,128}$"},
+    "time": {"type": "string", "format": "date-time", "description": "RFC 3339, UTC"},
+    "event": {"enum": ["session.start", "session.resume", "session.compact", "session.clear", "subagent.start", "turn", "handoff", "session.end"]},
+    "source": {"enum": ["agent_reported", "runtime_observed", "user_stated"]},
+
+    "scope": {
+      "type": "object",
+      "properties": {
+        "audience": {"enum": ["all", "main", "delegated", "session"], "default": "all"},
+        "agent_type": {"type": "string", "description": "only with audience=delegated"},
+        "session_id": {"$ref": "#/$defs/id", "description": "required with audience=session"}
+      }
+    },
+    "trigger": {
+      "type": "object",
+      "required": ["event"],
+      "properties": {"event": {"$ref": "#/$defs/event"}, "not_before": {"$ref": "#/$defs/time"}}
+    },
+
+    "memory": {
+      "type": "object",
+      "required": ["id", "project_id", "kind", "revision", "state", "text", "scope", "owner", "created_at", "updated_at"],
+      "properties": {
+        "id": {"$ref": "#/$defs/id"},
+        "project_id": {"$ref": "#/$defs/id"},
+        "kind": {"enum": ["instruction", "commitment"]},
+        "revision": {"type": "integer", "minimum": 1},
+        "state": {"enum": ["active", "revoked"]},
+        "text": {"type": "string", "description": "the user's wording, as confirmed"},
+        "scope": {"$ref": "#/$defs/scope"},
+        "owner": {"type": "string"},
+        "trigger": {"$ref": "#/$defs/trigger"},
+        "status": {"enum": ["open", "completed", "cancelled"], "description": "commitments only"},
+        "created_at": {"$ref": "#/$defs/time"},
+        "updated_at": {"$ref": "#/$defs/time"}
+      }
+    },
+
+    "draft": {
+      "type": "object",
+      "required": ["draft_id", "project_id", "kind", "text", "state", "proposed_by"],
+      "properties": {
+        "draft_id": {"$ref": "#/$defs/id"},
+        "state": {"enum": ["pending", "confirmed", "rejected"]},
+        "supersedes": {"type": ["object", "null"], "properties": {"memory_id": {"$ref": "#/$defs/id"}, "base_revision": {"type": "integer"}}},
+        "proposed_by": {"type": "object", "properties": {"actor": {"enum": ["user", "agent"]}, "session_id": {"type": ["string", "null"]}}}
+      }
+    },
+
+    "session": {
+      "type": "object",
+      "required": ["id", "client", "external_id", "bound"],
+      "properties": {
+        "id": {"$ref": "#/$defs/id"},
+        "client": {"type": "string"},
+        "external_id": {"type": "string"},
+        "project_id": {"type": ["string", "null"]},
+        "parent_id": {"type": ["string", "null"]},
+        "agent_type": {"type": ["string", "null"]},
+        "lineage_source": {"type": ["string", "null"]},
+        "bound": {"type": "boolean"}
+      }
+    },
+
+    "entry": {
+      "type": "object",
+      "required": ["text"],
+      "properties": {"text": {"type": "string", "minLength": 1}, "source": {"$ref": "#/$defs/source"}}
+    },
+    "checkpointBody": {
+      "type": "object",
+      "description": "null/absent = not reported (unknown); [] = reported: none",
+      "properties": {
+        "goal": {"type": ["string", "null"]},
+        "decisions": {"type": ["array", "null"], "items": {"allOf": [{"$ref": "#/$defs/entry"}, {"properties": {"why": {"type": ["string", "null"]}}}]}},
+        "tried": {"type": ["array", "null"], "items": {"allOf": [{"$ref": "#/$defs/entry"}, {"properties": {"why_ruled_out": {"type": ["string", "null"]}}}]}},
+        "verified": {"type": ["array", "null"], "items": {"$ref": "#/$defs/entry"}},
+        "unverified": {"type": ["array", "null"], "items": {"$ref": "#/$defs/entry"}},
+        "next": {"type": ["array", "null"], "items": {"$ref": "#/$defs/entry"}}
+      }
+    },
+    "checkpointAppend": {
+      "allOf": [
+        {"$ref": "#/$defs/checkpointBody"},
+        {"type": "object", "required": ["event_id", "session_id"],
+         "properties": {"event_id": {"$ref": "#/$defs/id"}, "session_id": {"$ref": "#/$defs/id"}}}
+      ]
+    },
+    "checkpoint": {
+      "allOf": [
+        {"$ref": "#/$defs/checkpointBody"},
+        {"type": "object", "required": ["id", "project_id", "session_id", "revision", "created_at", "durability", "sync"],
+         "properties": {
+           "id": {"$ref": "#/$defs/id"}, "project_id": {"$ref": "#/$defs/id"}, "session_id": {"$ref": "#/$defs/id"},
+           "revision": {"type": "integer", "minimum": 1}, "created_at": {"$ref": "#/$defs/time"},
+           "durability": {"const": "saved_locally"},
+           "sync": {"type": "object", "properties": {"pier": {"oneOf": [
+             {"const": "not_queued"},
+             {"type": "object", "properties": {"status": {"enum": ["pending", "confirmed"]}, "receipt": {"type": ["string", "null"]}}}
+           ]}}},
+           "origin": {"enum": ["own", "ancestor", "project_latest"], "description": "only inside a recall packet"}
+         }}
+      ]
+    },
+
+    "gap": {
+      "type": "object",
+      "required": ["kind"],
+      "properties": {
+        "kind": {"type": "string", "examples": ["unbound_session", "no_checkpoint", "missing_reason", "adapter_unavailable", "child_finished_without_checkpoint"]},
+        "detail": {},
+        "at": {"$ref": "#/$defs/time"},
+        "session_id": {"type": ["string", "null"]}
+      }
+    },
+
+    "packet": {
+      "type": "object",
+      "required": ["session", "event", "bound", "instructions", "commitments", "checkpoint", "references", "gaps", "complete", "generated_at"],
+      "properties": {
+        "session": {"$ref": "#/$defs/session"},
+        "event": {"$ref": "#/$defs/event"},
+        "bound": {"type": "boolean"},
+        "project_id": {"type": "string"},
+        "instructions": {"type": "array", "items": {"type": "object", "required": ["id", "revision", "text", "scope"]}},
+        "commitments": {"type": "array", "items": {"type": "object", "required": ["id", "revision", "text", "trigger", "status", "times_presented_before"]}},
+        "checkpoint": {"oneOf": [{"type": "null"}, {"$ref": "#/$defs/checkpoint"}]},
+        "references": {"type": "array", "items": {"type": "object", "required": ["type", "id", "reason"],
+          "properties": {"type": {"enum": ["instruction", "commitment", "checkpoint"]}, "reason": {"const": "over_budget"}}}},
+        "withdrawn": {"type": "array", "items": {"type": "object", "required": ["id", "revision", "now"],
+          "properties": {"now": {"enum": ["revoked", "revised", "no_longer_applicable"]}}}},
+        "deferred_commitments": {"type": "integer"},
+        "pending_proposals": {"type": "integer"},
+        "gaps": {"type": "array", "items": {"$ref": "#/$defs/gap"}},
+        "complete": {"type": "boolean", "description": "false when anything in force is listed only in references"},
+        "generated_at": {"$ref": "#/$defs/time"}
+      }
+    },
+
+    "error": {
+      "type": "object",
+      "required": ["code", "message", "data"],
+      "properties": {
+        "code": {"type": "integer"},
+        "message": {"type": "string"},
+        "data": {"type": "object", "required": ["kind"], "properties": {
+          "kind": {"enum": ["parse_error", "invalid_request", "method_not_found", "invalid_params", "not_found", "conflict", "forbidden", "revoked", "unbound", "idempotency_mismatch", "lineage_unknown", "unsupported_version", "internal"]},
+          "current_revision": {"type": "integer"}
+        }}
+      }
+    }
+  }
+}
