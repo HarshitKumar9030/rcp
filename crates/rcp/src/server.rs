@@ -198,7 +198,7 @@ fn network(method: &str, params: Value, sh: &Shared) -> Result<Value, RpcError> 
     if method == "sync/flush" {
         let plan = lock().flush_plan(params)?;
         let Some((sink, items)) = plan else { return Ok(Store::no_sink()) };
-        let results = items.into_iter().map(|(cid, t, payload)| { let r = sink.deliver(&cid, &t, &payload); (cid, r) }).collect();
+        let results = Store::deliver_all(&sink, items);
         lock().flush_record(sink.kind(), results)
     } else {
         let plan = lock().pull_plan(params)?;

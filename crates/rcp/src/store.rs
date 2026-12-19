@@ -1567,8 +1567,12 @@ impl Store {
     fn sync_flush(&mut self, params: Value) -> R {
         let plan = self.flush_plan(params)?;
         let Some((sink, items)) = plan else { return Ok(Self::no_sink()) };
-        let results = items.into_iter().map(|(cid, t, payload)| { let r = sink.deliver(&cid, &t, &payload); (cid, r) }).collect();
-        self.flush_record(sink.kind(), results)
+        self.flush_record(sink.kind(), Self::deliver_all(&sink, items))
+    }
+
+    /// Step 2 of a flush, run without the store lock by the server.
+    pub fn deliver_all(sink: &Sink, items: Vec<(String, Target, Value)>) -> Vec<(String, Result<Delivery, String>)> {
+        items.into_iter().map(|(cid, t, payload)| { let r = sink.deliver(&cid, &t, &payload); (cid, r) }).collect()
     }
 
     pub fn no_sink() -> Value {
@@ -1589,7 +1593,7 @@ impl Store {
                 "SELECT o.checkpoint_id, o.project_id, pr.name, COALESCE(se.client, 'agent') FROM outbox o
                    JOIN sync_policies sp ON sp.project_id=o.project_id AND sp.sink=o.sink
                    JOIN projects pr ON pr.id=o.project_id
-                   LEFT JOIN checkpoints c ON c.id=o.checkpoint_id LEFT JOIN sessions se ON se.id=c.session_id
+                   JOIN checkpoints c ON c.id=o.checkpoint_id LEFT JOIN sessions se ON se.id=c.session_id
                  WHERE o.sink='pier' AND o.status='pending' AND sp.enabled=1 AND (?1 IS NULL OR o.project_id=?1)
                  ORDER BY c.created_at, c.revision LIMIT 50",
             )?;
@@ -1678,7 +1682,7 @@ impl Store {
                      ON CONFLICT(project_id) DO UPDATE SET body=excluded.body, fetched_at=excluded.fetched_at, last_error=NULL, tried_at=excluded.tried_at",
                     params![project_id, body, now],
                 )?;
-                Ok(json!({"pulled": true, "chars": body.len(), "fetched_at": fmt_time(now)}))
+                Ok(json!({"pulled": true, "chars": body.chars().count(), "fetched_at": fmt_time(now)}))
             }
             Ok(None) => Ok(json!({"pulled": false, "reason": "the sink has no shared state to offer"})),
             Err(e) => {
