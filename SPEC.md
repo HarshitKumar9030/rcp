@@ -335,3 +335,21 @@ Adapters record lifecycle evidence with `events/record`. Kinds this implementati
 events recorded by the session whose checkpoint the packet inherits, at or after that checkpoint's
 `created_at`, so a successor learns that its predecessor was cut off. Renderers SHOULD show `detail.summary`
 when it is present.
+
+### Optional clock capability
+
+When discovery advertises `clock: true`, both roles can use the following methods.
+Times are RFC 3339 UTC. Schedules are local to a project and do not sync.
+
+- `clock/now` takes no parameters and returns `now` and `epoch_ms`.
+- `clock/every` takes `project_id`, integer `every_seconds` (1–31536000) and
+  `task` (1–512 trimmed UTF-8 bytes). Returns a new `id` and `next_at`, one
+  period from creation. Each call creates a distinct schedule.
+- `clock/list` takes `project_id` and returns `now`, `tasks` (each with `id`,
+  `task`, `every_seconds`, `due_at`) and `wait_ms` until the earliest due time
+  (null for no schedules).
+- `clock/take` has the same shape but atomically claims up to eight due tasks
+  in due-time and ID order. Each advances to the first future tick on its
+  original cadence. `wait_ms` reflects the remaining queue. Delivery is
+  at most once per tick, so a lost reply can lose a reminder.
+- `clock/cancel` takes `project_id` and `id` and returns boolean `cancelled`.

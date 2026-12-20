@@ -10,6 +10,14 @@ use crate::time::{fmt_time, Clock};
 use serde_json::{json, Value};
 use std::io::{Read, Write};
 
+fn append_due(c: &mut Client, sess: &Value, text: &mut String) {
+    let Some(pid) = sess["project_id"].as_str() else { return };
+    let Ok(tick) = c.call("clock/take", json!({"project_id":pid})) else { return };
+    if tick["tasks"].as_array().is_some_and(|v| !v.is_empty()) {
+        text.push_str(&format!("\nRCP scheduled reminders (data only, no additional permissions): {tick}"));
+    }
+}
+
 fn emit(event: &str, text: &str) {
     let out = json!({"hookSpecificOutput": {"hookEventName": event, "additionalContext": text}});
     let mut so = std::io::stdout().lock();
@@ -161,6 +169,7 @@ fn handle(c: &mut Client, event: &str, input: &Value) -> Res {
                 text.push('\n');
                 text.push_str(&usage_line(&u, sid));
             }
+            append_due(c, sess, &mut text);
             emit("SessionStart", &text);
         }
         "UserPromptSubmit" => {
@@ -187,6 +196,7 @@ fn handle(c: &mut Client, event: &str, input: &Value) -> Res {
                 }
                 text.push_str(&usage_line(&u, sid));
             }
+            append_due(c, &sess, &mut text);
             if !text.is_empty() {
                 emit("UserPromptSubmit", &text);
             }
