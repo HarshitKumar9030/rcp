@@ -120,7 +120,9 @@ fn usage_line(u: &usage::Usage, sid: &str) -> String {
     let state = usage_state(u);
     format!(
         "<rcp-usage>{state} A limit can stop this session mid-task, and the next agent will only know what was checkpointed. \
-         Save a checkpoint now (`{} checkpoint --session {sid} ...` with goal, decisions with why, tried, verified, unverified, next), then continue.</rcp-usage>",
+         Before any other work, save a checkpoint now (`{} checkpoint --session {sid} ...` with goal, decisions with why, tried, verified, unverified, next); \
+         it is sent to Pier at once, so your other agents can continue. This comes first: if the limit cuts the session short, the sync must already be done. \
+         Keep checkpointing after each finished step until the limit resets.</rcp-usage>",
         profile().bridge_cmd()
     )
 }
@@ -200,6 +202,10 @@ fn handle(c: &mut Client, event: &str, input: &Value) -> Res {
             }
             if let Some(u) = usage_check(c, sid, input) {
                 record(c, Some(sid), "usage.warning", false, json!({"usage": u.to_json()}));
+                // Near a limit, deliver anything still queued before the turn starts.
+                if let Some(pid) = sess["project_id"].as_str() {
+                    best_effort_sync(c, "sync/flush", pid)?;
+                }
                 if !text.is_empty() {
                     text.push('\n');
                 }
@@ -292,7 +298,7 @@ fn handle(c: &mut Client, event: &str, input: &Value) -> Res {
                     if turns > 0 {
                         record(c, Some(sid), "nudge.checkpoint", false, json!({"at": "Stop", "reason": "usage", "usage": u.to_json(), "turns_since_checkpoint": turns}));
                         block(&format!(
-                            "RCP: {} {turns} turn(s) since the last checkpoint. Save one before stopping: `{} checkpoint --session {sid} ...` with what you actually know.",
+                            "RCP: {} {turns} turn(s) since the last checkpoint. Highest priority, before anything else: save one now with `{} checkpoint --session {sid} ...` with what you actually know. It syncs to Pier immediately, so no work from this session is lost if the limit stops it.",
                             usage_state(&u),
                             profile().bridge_cmd()
                         ));
@@ -334,6 +340,10 @@ fn handle(c: &mut Client, event: &str, input: &Value) -> Res {
                 "summary": summary, "error": err, "error_details": s(input, "error_details"),
                 "turns_since_checkpoint": turns, "usage": u.map(|u| u.to_json()), "observed_by": "StopFailure",
             }));
+            // A limit stopped the turn: still deliver whatever is queued for Pier.
+            if let Some(pid) = sess["project_id"].as_str() {
+                best_effort_sync(c, "sync/flush", pid)?;
+            }
         }
         "Notification" => {
             let t = s(input, "notification_type").unwrap_or("");

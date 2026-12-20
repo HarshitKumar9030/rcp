@@ -228,8 +228,12 @@ What the adapter does:
 
 * **Warn threshold.** At 85% or more of any window (`RCP_<CLI>_LIMIT_WARN`, `0`
   disables), each prompt carries an `<rcp-usage>` line telling the model to
-  checkpoint now. Stop blocks once if any turn is unsaved (never loops:
-  `stop_hook_active`).
+  checkpoint now, before any other work. Stop blocks once if any turn is
+  unsaved (never loops: `stop_hook_active`).
+* **Sync first.** With Pier sync on, `checkpoint` delivers to Pier before it
+  returns, so the last command a session runs near a limit is already synced.
+  A prompt over the threshold, and a turn a limit stops, also send anything
+  still queued.
 * **When a limit stops a turn.** A `limit.hit` gap (or `turn_failed` for other
   API errors) is recorded with the error, the usage figures and the number of
   turns since the last checkpoint. The resumed session sees it under Known

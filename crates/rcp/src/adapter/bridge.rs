@@ -177,11 +177,30 @@ fn checkpoint(c: &mut Client, sid: &str, flags: &[(String, String)]) -> String {
     };
     p["event_id"] = json!(eid);
     let r = c.call("checkpoints/append", p).unwrap_or_else(|e| die(&e.to_string()));
-    let ck = &r["checkpoint"];
-    let pier = match &ck["sync"]["pier"] {
+    let mut ck = r["checkpoint"].clone();
+    let status = |ck: &Value| match &ck["sync"]["pier"] {
         Value::String(s) => s.clone(),
         v => v["status"].as_str().unwrap_or("?").to_string(),
     };
+    // Send it to Pier now rather than at the next Stop: near a usage limit this
+    // command may be the last thing the session runs.
+    let mut note = String::new();
+    if status(&ck) == "pending" {
+        if let (Some(pid), Some(id)) = (ck["project_id"].as_str().map(String::from), ck["id"].as_str().map(String::from)) {
+            match c.call("sync/flush", json!({"project_id": pid})) {
+                Ok(f) => {
+                    if let Ok(g) = c.call("checkpoints/get", json!({"checkpoint_id": id})) {
+                        ck = g["checkpoint"].clone();
+                    }
+                    if let Some(e) = f["last_error"].as_str() {
+                        note = format!(" ({e}; it stays queued and is retried at the next Stop)");
+                    }
+                }
+                Err(e) => note = format!(" ({e}; it stays queued and is retried at the next Stop)"),
+            }
+        }
+    }
+    let pier = status(&ck) + &note;
     format!(
         "Checkpoint {} r{} saved locally for session {sid}{}. Pier: {pier}.",
         ck["id"].as_str().unwrap_or(""),
