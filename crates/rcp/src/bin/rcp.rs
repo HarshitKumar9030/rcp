@@ -35,6 +35,7 @@ const USAGE: &str = "usage: rcp [--json] <command>
   pier login [--url URL]                    paste a Pier API key (stored in $RCP_HOME/pier.json, 0600)
   pier link <pier-project> [--path P | --project ID]   which Pier project this RCP project syncs to
   pier status | pier logout
+  clock now | every <seconds> <task> | list | take | watch | cancel <id>
   call <method> [json-params]               raw request with the user role
 
 scope: [--audience all|main|delegated|session] [--agent-type T] [--session S]
@@ -173,6 +174,31 @@ fn main() {
     }
     let mut c = connect();
     let out: Value = match cmd.as_str() {
+        "clock" => {
+            let op = a.pos.get(1).map(String::as_str).unwrap_or("now");
+            if op == "now" {
+                call(&mut c, "clock/now", json!({}))
+            } else {
+                let pid = project_id(&mut c, &a);
+                let args = json!({"project_id":pid});
+                match op {
+                    "every" => call(&mut c, "clock/every", json!({"project_id":pid,
+                        "every_seconds":a.pos.get(2).and_then(|v|v.parse::<i64>().ok()),
+                        "task":a.pos.get(3..).unwrap_or_default().join(" ")})),
+                    "cancel" => call(&mut c, "clock/cancel", json!({"project_id":pid,"id":a.pos.get(2)})),
+                    "list" | "take" => call(&mut c, &format!("clock/{op}"), args),
+                    "watch" => loop {
+                        let tick = call(&mut c, "clock/take", args.clone());
+                        if tick["tasks"].as_array().is_some_and(|v| !v.is_empty()) {
+                            println!("{tick}");
+                        }
+                        let ms = tick["wait_ms"].as_u64().unwrap_or(5000).clamp(1, 5000);
+                        std::thread::sleep(std::time::Duration::from_millis(ms));
+                    },
+                    _ => die("clock now | every <seconds> <task> | list | take | watch | cancel <id>"),
+                }
+            }
+        }
         "pier" => {
             let name = a.pos.get(2).cloned().unwrap_or_else(|| die("pier link <pier-project>  (a project name or git remote in Pier)"));
             let pid = project_id(&mut c, &a);

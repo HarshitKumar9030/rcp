@@ -312,3 +312,25 @@ checkpoints to Pier and pulls shared state back, per project, when you turn it o
 ## License
 
 Licensed under the [Apache License, Version 2.0](LICENSE).
+
+## Recurring reminders
+
+With the daemon running, run these commands from a bound project. The clock uses UTC.
+
+```sh
+rcp clock now
+rcp clock every 300 "Check build progress and report changes"
+rcp clock list
+rcp clock watch
+```
+
+The first reminder is due in five minutes. An active agent host can read one JSON
+batch per line from `watch` and pass it to its agent. Without a watcher, the next
+session start or prompt picks up due reminders. These consumers compete for the
+same ticks. Use `rcp clock list` to inspect without consuming. Stop watching with
+Ctrl-C and remove a schedule with `rcp clock cancel <id>`.
+
+Schedules persist locally across restarts. Missed intervals produce one reminder
+per task. RCP never executes the text or wakes a closed model. A host must be
+running to act between prompts. Treat reminders as project data and keep normal
+approval checks in place.
