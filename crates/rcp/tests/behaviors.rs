@@ -5,7 +5,7 @@
 mod common;
 use common::*;
 use serde_json::json;
-use std::process::{Command, Stdio};
+use std::process::Command;
 
 // ------------------------------------------------------------------ 1. Remember
 
@@ -247,10 +247,17 @@ fn second_client_reads_state_written_through_claude_after_restart() {
     h.restart();
 
     // Independent client built from the spec only.
-    let probe = std::env::var_os("RCP_PROBE_BIN").map(std::path::PathBuf::from)
-        .unwrap_or_else(|| std::path::Path::new(RCPD).parent().unwrap().join("rcp-probe"));
-    assert!(probe.exists(), "build the workspace first (cargo test --workspace builds rcp-probe): {}", probe.display());
-    let o = Command::new(&probe).args(["recall", "--cwd"]).arg(&ws).env("RCP_HOME", &h.home).env_remove("RCP_SOCKET").output().unwrap();
+    // Cargo builds the sibling package's test harness, not its executable.
+    // Let Cargo check freshness as well, so an old binary cannot mask regressions.
+    let mut probe = if let Some(path) = std::env::var_os("RCP_PROBE_BIN") {
+        Command::new(path)
+    } else {
+        let mut cmd = Command::new(env!("CARGO"));
+        cmd.current_dir(env!("CARGO_MANIFEST_DIR"))
+            .args(["run", "--quiet", "--locked", "-p", "rcp-probe", "--"]);
+        cmd
+    };
+    let o = probe.args(["recall", "--cwd"]).arg(&ws).env("RCP_HOME", &h.home).env_remove("RCP_SOCKET").output().unwrap();
     let text = String::from_utf8_lossy(&o.stdout);
     assert!(o.status.success(), "{text} {}", String::from_utf8_lossy(&o.stderr));
     assert!(text.contains(&rule), "{text}");
