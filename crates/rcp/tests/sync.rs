@@ -1,0 +1,135 @@
+// Exercise a real daemon against a stalled loopback listener, never a live account.
+mod common;
+use common::H;
+use rcp_core::sink::{Delivery, MockPier, PierConfig, Sink};
+use rcp_core::store::{Role, Store};
+use rcp_core::time::Clock;
+use serde_json::json;
+use std::net::TcpListener;
+use std::path::Path;
+use std::time::Duration;
+
+fn stalled() -> (H, TcpListener, String, String) {
+    let h = H::new();
+    let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+    PierConfig {
+        url: format!("http://{}", listener.local_addr().unwrap()),
+        key: "fixture".into(),
+        ..Default::default()
+    }
+    .save(&h.home)
+    .unwrap();
+    let ws = h.ws("repo");
+    let pid = h.bind(&ws);
+    h.user()
+        .call("projects/setSync", json!({"project_id":pid,"sink":"pier","enabled":true}))
+        .unwrap();
+    let session = h
+        .bridge()
+        .call(
+            "sessions/register",
+            json!({"client":"claude-code","external_id":"s","cwd":ws}),
+        )
+        .unwrap();
+    let sid = session["session"]["id"].as_str().unwrap().to_owned();
+    h.bridge()
+        .call(
+            "checkpoints/append",
+            json!({"session_id":sid,"event_id":"first","goal":"local-progress"}),
+        )
+        .unwrap();
+    (h, listener, pid, sid)
+}
+
+#[test]
+fn timed_out_pull_still_recalls_local_work() {
+    let (h, _listener, _, _) = stalled();
+    let start = json!({"hook_event_name":"SessionStart","session_id":"s","cwd":h.ws("repo")});
+    let packet = h.hook_env(start, &[("RCP_CLAUDE_TIMEOUT_MS", "250")]);
+    assert!(packet.unwrap_or_default().contains("local-progress"));
+}
+
+#[test]
+fn timed_out_flush_still_checks_for_a_reminder() {
+    let (h, _listener, _, sid) = stalled();
+    h.bridge()
+        .call(
+            "events/record",
+            json!({"session_id":sid,"client":"claude-code","kind":"turn"}),
+        )
+        .unwrap();
+    let stop = json!({"hook_event_name":"Stop","session_id":"s","cwd":h.ws("repo")});
+    let output = h.hook_env(stop, &[("RCP_CLAUDE_TIMEOUT_MS", "250"), ("RCP_CLAUDE_NUDGE_TURNS", "1")]);
+    assert!(output.unwrap_or_default().starts_with("BLOCK:"));
+}
+
+#[test]
+fn concurrent_flush_skips_busy_rows_and_failure_releases_them() {
+    let (h, listener, pid, _) = stalled();
+    listener.set_nonblocking(true).unwrap();
+    let mut client = h.bridge();
+    let first = std::thread::spawn(move || client.call("sync/flush", json!({})).unwrap());
+    let deadline = std::time::Instant::now() + Duration::from_secs(3);
+    let stream = loop {
+        if let Ok((s, _)) = listener.accept() {
+            break s;
+        }
+        assert!(std::time::Instant::now() < deadline, "first delivery never started");
+        std::thread::sleep(Duration::from_millis(5));
+    };
+    let second = h.bridge().call("sync/flush", json!({"project_id":pid})).unwrap();
+    assert_eq!(second["delivered"], 0);
+    assert!(listener.accept().is_err());
+    drop(stream);
+    drop(listener);
+    assert_eq!(first.join().unwrap()["failed"], 1);
+    assert_eq!(h.bridge().call("sync/flush", json!({})).unwrap()["failed"], 1);
+}
+
+#[test]
+fn failed_batch_yields_to_new_work_and_receipts_are_monotonic() {
+    let h = H::with_mock(true);
+    let sink = Sink::Mock(MockPier::new(h.mock.clone().unwrap()).unwrap());
+    let mut db = Store::open(Path::new(":memory:"), Clock::System, Some(sink)).unwrap();
+    let ws = h.ws("repo");
+    let pid = db.handle("projects/bind", json!({"path":ws}), Role::User).unwrap()["project"]["id"].clone();
+    db.handle(
+        "projects/setSync",
+        json!({"project_id":pid,"sink":"pier","enabled":true}),
+        Role::User,
+    )
+    .unwrap();
+    let sid = db
+        .handle(
+            "sessions/register",
+            json!({"client":"test","external_id":"s","cwd":ws}),
+            Role::Bridge,
+        )
+        .unwrap()["session"]["id"]
+        .clone();
+    for i in 0..51 {
+        db.handle(
+            "checkpoints/append",
+            json!({"session_id":sid,"event_id":format!("c{i}"),"goal":"test"}),
+            Role::Bridge,
+        )
+        .unwrap();
+    }
+    let (_, batch) = db.flush_plan(json!({})).unwrap().unwrap();
+    assert_eq!(batch.len(), 50);
+    db.flush_record(
+        "mock",
+        batch.into_iter().map(|(id, _, _)| (id, Err("offline".into()))).collect(),
+    )
+    .unwrap();
+    let (_, retry) = db.flush_plan(json!({})).unwrap().unwrap();
+    assert_eq!(retry[0].0, "c50");
+    db.flush_record("mock", vec![("c50".into(), Ok(Delivery::Accepted("saved".into())))])
+        .unwrap();
+    db.flush_record("mock", vec![("c50".into(), Err("late failure".into()))])
+        .unwrap();
+    let cp = db
+        .handle("checkpoints/get", json!({"checkpoint_id":"c50"}), Role::Bridge)
+        .unwrap();
+    assert_eq!(cp["checkpoint"]["sync"]["pier"]["receipt"], "saved");
+}

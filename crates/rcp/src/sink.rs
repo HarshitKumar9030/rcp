@@ -68,11 +68,20 @@ impl Sink {
     }
 
     pub fn deliver(&self, checkpoint_id: &str, target: &Target, payload: &Value) -> Result<Delivery, String> {
+        self.deliver_with(checkpoint_id, target, payload, &mut None)
+    }
+
+    // Share the connection pool across a batch, but keep reading the current
+    // configuration for each delivery so logout still takes effect immediately.
+    pub(crate) fn deliver_with(
+        &self, checkpoint_id: &str, target: &Target, payload: &Value, transport: &mut Option<ureq::Agent>,
+    ) -> Result<Delivery, String> {
         match self {
             Sink::Mock(m) => m.deliver(checkpoint_id, payload).map_err(|e| e.to_string()),
             Sink::Pier { home } => {
                 let cfg = PierConfig::load(home).map_err(|e| e.to_string())?.ok_or("not signed in to Pier: run `rcp pier login`")?;
-                PierHttp::new(cfg).deliver(checkpoint_id, target, payload)
+                let agent = transport.get_or_insert_with(PierHttp::transport).clone();
+                PierHttp { cfg, agent }.deliver(checkpoint_id, target, payload)
             }
         }
     }
@@ -256,8 +265,11 @@ pub fn pier_body(checkpoint_id: &str, target: &Target, cp: &Value) -> Value {
 
 impl PierHttp {
     pub fn new(cfg: PierConfig) -> Self {
-        let agent = ureq::AgentBuilder::new().timeout_connect(Duration::from_secs(5)).timeout(Duration::from_secs(15)).build();
-        PierHttp { cfg, agent }
+        PierHttp { cfg, agent: Self::transport() }
+    }
+
+    fn transport() -> ureq::Agent {
+        ureq::AgentBuilder::new().timeout_connect(Duration::from_secs(5)).timeout(Duration::from_secs(15)).build()
     }
 
     fn url(&self, path: &str) -> String {

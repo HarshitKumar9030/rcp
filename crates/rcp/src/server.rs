@@ -6,6 +6,7 @@ use crate::store::{Role, Store};
 use crate::time::Clock;
 use crate::PROTOCOL_VERSION;
 use serde_json::{json, Value};
+use std::collections::HashSet;
 use std::fs::{self, OpenOptions};
 use std::io::{BufRead, BufReader, Write};
 use std::os::fd::AsRawFd;
@@ -68,6 +69,7 @@ fn ct_eq(a: &str, b: &str) -> bool {
 
 struct Shared {
     store: Mutex<Store>,
+    sending: Mutex<HashSet<String>>,
     user_token: String,
     crash_after_commit: Option<String>,
     verbose: bool,
@@ -105,6 +107,7 @@ pub fn run(cfg: Config) -> std::io::Result<()> {
 
     let shared = Arc::new(Shared {
         store: Mutex::new(store),
+        sending: Mutex::default(),
         user_token,
         crash_after_commit: cfg.crash_after_commit,
         verbose: cfg.verbose,
@@ -196,10 +199,22 @@ fn serve(stream: UnixStream, sh: &Shared) -> std::io::Result<()> {
 fn network(method: &str, params: Value, sh: &Shared) -> Result<Value, RpcError> {
     let lock = || sh.store.lock().unwrap_or_else(|p| p.into_inner());
     if method == "sync/flush" {
-        let plan = lock().flush_plan(params)?;
-        let Some((sink, items)) = plan else { return Ok(Store::no_sink()) };
+        // Reserve checkpoint IDs while planning, including when a global
+        // flush overlaps a project flush. No locks are held during HTTP.
+        let (sink, items) = {
+            let db = lock();
+            let Some((sink, mut items)) = db.flush_plan(params)? else { return Ok(Store::no_sink()) };
+            let mut busy = sh.sending.lock().unwrap_or_else(|p| p.into_inner());
+            items.retain(|(id, _, _)| busy.insert(id.clone()));
+            (sink, items)
+        };
         let results = Store::deliver_all(&sink, items);
-        lock().flush_record(sink.kind(), results)
+        let mut db = lock();
+        let mut busy = sh.sending.lock().unwrap_or_else(|p| p.into_inner());
+        for (id, _) in &results {
+            busy.remove(id);
+        }
+        db.flush_record(sink.kind(), results)
     } else {
         let plan = lock().pull_plan(params)?;
         let Some((sink, pid, target)) = plan else {

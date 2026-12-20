@@ -275,7 +275,9 @@ pending. The runtime never flushes on its own.
 ← {"result":{"enabled":true,"sink":"pier","pending":0,"confirmed":4,"last_error":null,"pulled_at":"2026-12-19T11:37:58Z"}}
 ```
 
-A failed delivery stays `pending` with `last_error` and is retried at the next flush.
+A failed delivery stays `pending` with `last_error` and is eligible for retry on the next flush.
+The reference runtime takes up to 50 rows per flush, preferring fewer attempts and then older
+updates. Overlapping flushes skip rows already being delivered. A confirmed receipt is final.
 `already_had` covers a retry after a lost acknowledgment, and a sink that already
 holds a newer checkpoint from the same session (which supersedes the retried one).
 

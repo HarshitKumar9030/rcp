@@ -121,6 +121,15 @@ fn turns_since_checkpoint(c: &mut Client, sid: &str) -> i64 {
     c.call("sessions/get", json!({"session_id": sid})).ok().and_then(|g| g["session"]["turns_since_checkpoint"].as_i64()).unwrap_or(0)
 }
 
+// A timed-out call can still send its reply. Never read that reply as the
+// result of the next local request, and never replay a possibly completed write.
+fn best_effort_sync(c: &mut Client, method: &str, project_id: &str) -> Res {
+    if c.call(method, json!({"project_id": project_id})).is_err() {
+        *c = connect()?;
+    }
+    Ok(())
+}
+
 fn handle(c: &mut Client, event: &str, input: &Value) -> Res {
     match event {
         "SessionStart" => {
@@ -153,7 +162,7 @@ fn handle(c: &mut Client, event: &str, input: &Value) -> Res {
             // Projects with Pier sync on: refresh Pier's shared state first, so work done on another
             // machine shows up. Best effort; a slow or absent Pier never blocks the session.
             if let Some(pid) = sess["project_id"].as_str() {
-                let _ = c.call("sync/pull", json!({"project_id": pid}));
+                best_effort_sync(c, "sync/pull", pid)?;
             }
             let r = c.call("context/recall", json!({"session_id": sid, "event": ev, "record_presentation": true}))?;
             let mut text = render_packet(&r["packet"], Some(&profile().bridge_cmd()));
@@ -261,7 +270,7 @@ fn handle(c: &mut Client, event: &str, input: &Value) -> Res {
             // Opportunistic: deliver pending checkpoints if this project opted in to a sink.
             let Some(sess) = session_for(c, input)? else { return Ok(()) };
             let Some(pid) = sess["project_id"].as_str() else { return Ok(()) };
-            let _ = c.call("sync/flush", json!({"project_id": pid}));
+            best_effort_sync(c, "sync/flush", pid)?;
             let every: i64 = profile().env("NUDGE_TURNS").and_then(|v| v.parse().ok()).unwrap_or(3);
             let active = input.get("stop_hook_active").and_then(Value::as_bool).unwrap_or(false);
             let sid = sess["id"].as_str().unwrap_or("").to_string();
