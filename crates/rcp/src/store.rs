@@ -23,9 +23,13 @@ pub enum Role {
     User,
 }
 
+mod clock;
+
 type R = Result<Value, RpcError>;
 
 const SCHEMA: &str = r#"
+CREATE TABLE IF NOT EXISTS timers(id TEXT PRIMARY KEY, project_id TEXT NOT NULL, task TEXT NOT NULL, period_ms INTEGER NOT NULL, due INTEGER NOT NULL);
+CREATE INDEX IF NOT EXISTS timers_due ON timers(project_id,due,id);
 CREATE TABLE IF NOT EXISTS meta(key TEXT PRIMARY KEY, value TEXT NOT NULL);
 CREATE TABLE IF NOT EXISTS projects(id TEXT PRIMARY KEY, name TEXT NOT NULL, created_at INTEGER NOT NULL);
 CREATE TABLE IF NOT EXISTS bindings(path TEXT PRIMARY KEY, project_id TEXT NOT NULL REFERENCES projects(id), created_at INTEGER NOT NULL);
@@ -304,6 +308,7 @@ impl Store {
     pub fn handle(&mut self, method: &str, params: Value, role: Role) -> R {
         let params = if params.is_null() { json!({}) } else { params };
         match method {
+            "clock/now" | "clock/every" | "clock/list" | "clock/take" | "clock/cancel" => self.timers(method, params),
             "rcp/discover" => Ok(self.discover()),
             "projects/bind" => self.projects_bind(params, role),
             "projects/resolve" => self.projects_resolve(params),
@@ -346,6 +351,7 @@ impl Store {
                 "memory_kinds": ["instruction", "commitment"],
                 "audiences": ["all", "main", "delegated", "session"],
                 "time_gate": true,
+                "clock": true,
                 "delta_recall": true,
                 "handoff_refs": true,
                 "roles": ["bridge", "user"],
