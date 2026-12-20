@@ -45,6 +45,7 @@ CREATE INDEX IF NOT EXISTS checkpoints_project ON checkpoints(project_id, create
 CREATE TABLE IF NOT EXISTS events(id INTEGER PRIMARY KEY, project_id TEXT, session_id TEXT, client TEXT NOT NULL, kind TEXT NOT NULL, gap INTEGER NOT NULL, detail_json TEXT, occurred_at INTEGER NOT NULL, recorded_at INTEGER NOT NULL);
 CREATE INDEX IF NOT EXISTS events_session ON events(session_id, gap);
 CREATE TABLE IF NOT EXISTS outbox(checkpoint_id TEXT NOT NULL, sink TEXT NOT NULL, project_id TEXT NOT NULL, status TEXT NOT NULL, attempts INTEGER NOT NULL DEFAULT 0, last_error TEXT, updated_at INTEGER NOT NULL, confirmed_at INTEGER, receipt TEXT, PRIMARY KEY(checkpoint_id, sink));
+CREATE INDEX IF NOT EXISTS outbox_pending ON outbox(sink, project_id, attempts, updated_at) WHERE status='pending';
 CREATE TABLE IF NOT EXISTS pier_snapshots(project_id TEXT PRIMARY KEY REFERENCES projects(id), body TEXT NOT NULL, fetched_at INTEGER NOT NULL, last_error TEXT, tried_at INTEGER NOT NULL);
 INSERT OR IGNORE INTO meta(key, value) VALUES ('schema_version', '1');
 "#;
@@ -1572,7 +1573,11 @@ impl Store {
 
     /// Step 2 of a flush, run without the store lock by the server.
     pub fn deliver_all(sink: &Sink, items: Vec<(String, Target, Value)>) -> Vec<(String, Result<Delivery, String>)> {
-        items.into_iter().map(|(cid, t, payload)| { let r = sink.deliver(&cid, &t, &payload); (cid, r) }).collect()
+        let mut transport = None;
+        items.into_iter().map(|(cid, t, payload)| {
+            let result = sink.deliver_with(&cid, &t, &payload, &mut transport);
+            (cid, result)
+        }).collect()
     }
 
     pub fn no_sink() -> Value {
@@ -1595,7 +1600,7 @@ impl Store {
                    JOIN projects pr ON pr.id=o.project_id
                    JOIN checkpoints c ON c.id=o.checkpoint_id LEFT JOIN sessions se ON se.id=c.session_id
                  WHERE o.sink='pier' AND o.status='pending' AND sp.enabled=1 AND (?1 IS NULL OR o.project_id=?1)
-                 ORDER BY c.created_at, c.revision LIMIT 50",
+                 ORDER BY o.attempts, o.updated_at, c.created_at, c.revision, o.rowid LIMIT 50",
             )?;
             let v = stmt.query_map([&a.project_id], |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?, r.get(3)?)))?.collect::<Result<_, _>>()?;
             v
@@ -1613,8 +1618,12 @@ impl Store {
     pub fn flush_record(&mut self, kind: &str, results: Vec<(String, Result<Delivery, String>)>) -> R {
         let (mut delivered, mut had, mut failed) = (0, 0, 0);
         let mut last_error = None;
+        if results.is_empty() {
+            return Ok(json!({"sink": kind, "delivered": 0, "already_had": 0, "failed": 0}));
+        }
+        let now = self.clock.now_ms();
+        let tx = self.conn.transaction_with_behavior(TransactionBehavior::Immediate)?;
         for (cid, res) in results {
-            let now = self.clock.now_ms();
             let (status, receipt, err) = match res {
                 Ok(Delivery::Accepted(r)) => {
                     delivered += 1;
@@ -1630,12 +1639,12 @@ impl Store {
                     ("pending", None, Some(e))
                 }
             };
-            self.conn.execute(
+            tx.prepare_cached(
                 "UPDATE outbox SET status=?1, receipt=?2, last_error=?3, attempts=attempts+1, updated_at=?4,
-                 confirmed_at=CASE WHEN ?1='confirmed' THEN ?4 ELSE confirmed_at END WHERE checkpoint_id=?5 AND sink='pier'",
-                params![status, receipt, err, now, cid],
-            )?;
+                 confirmed_at=CASE WHEN ?1='confirmed' THEN ?4 ELSE confirmed_at END WHERE checkpoint_id=?5 AND sink='pier' AND status='pending'",
+            )?.execute(params![status, receipt, err, now, cid])?;
         }
+        tx.commit()?;
         let mut out = json!({"sink": kind, "delivered": delivered, "already_had": had, "failed": failed});
         if let Some(e) = last_error {
             out["last_error"] = json!(e);
